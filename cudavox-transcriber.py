@@ -3,7 +3,7 @@
 用途：选择本地音频文件或文件夹，执行转写，并将结果保存到用户选择的目录。
 配置：模型、ASR 与声纹参数仍从项目配置读取；输入和输出路径由 HTML 页面当次选择，
 不从 YAML 或 env 文件读取。外部 AI 服务必须由其管理程序预先启动。
-示例：python main.py
+示例：python cudavox-transcriber.py
 输出：浏览器工作台地址显示在控制台；转写文件由页面写入用户选择的本地目录。
 """
 
@@ -250,7 +250,10 @@ class Handler(SimpleHTTPRequestHandler):
             settings.app.input_path = ""
             settings.app.output_dir = str(output_dir)
             settings.app.temp_dir = str(output_dir / ".cudavox_tmp")
-            settings.campp.db_dir = str(ROOT / ".cudavox" / "voiceprints")
+            voiceprint_db = Path(settings.campp.db_dir).expanduser()
+            if not voiceprint_db.is_absolute():
+                voiceprint_db = ROOT / voiceprint_db
+            settings.campp.db_dir = str(voiceprint_db.resolve())
             pipeline = CudaVoxPipeline(settings)
             pipeline.logger.addHandler(UiLogHandler(pipeline.logger))
             pipeline.progress_callback = self._record_progress
@@ -266,7 +269,7 @@ class Handler(SimpleHTTPRequestHandler):
                 if json_file:
                     file_hash = _file_hash(path)
                     item = {"id": file_hash, "hash": file_hash, "audio": str(path.resolve()), "json": json_file,
-                            "voiceprints": str(ROOT / ".cudavox" / "voiceprints"), "updated_at": datetime.now().isoformat(timespec="seconds")}
+                            "voiceprints": settings.campp.db_dir, "updated_at": datetime.now().isoformat(timespec="seconds")}
                     with LOG_LOCK:
                         CURRENT_ITEMS.append(item)
                     recordings = _load_recording_index()
@@ -395,18 +398,105 @@ def main() -> int:
     setup_logger(log_level=logging.INFO)
     logger = get_logger(__name__)
     from socketserver import TCPServer
+    from tkinter import Button, Label, Tk, messagebox
 
     TCPServer.allow_reuse_address = True
-    server = ThreadingHTTPServer(("127.0.0.1", 8765), Handler)
-    url = "http://127.0.0.1:8765/"
-    logger.info("HTML 转写工作台已启动: %s", url)
-    threading.Timer(0.5, lambda: webbrowser.open_new(url)).start()
+    server = None
+    server_thread = None
+    shutdown_thread = None
+    closing = False
+
+    root = Tk()
+    root.title("CudaVox 音频转写")
+    root.geometry("420x220")
+    root.resizable(False, False)
+
+    status = Label(root, text="音频识别服务尚未启动", font=("Microsoft YaHei UI", 11))
+    status.pack(pady=(28, 18))
+
+    def start_html() -> None:
+        nonlocal server, server_thread
+        try:
+            if server is None or server_thread is None or not server_thread.is_alive():
+                if server is not None:
+                    server.server_close()
+                server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+                server.daemon_threads = True
+                server.block_on_close = False
+                server_thread = threading.Thread(
+                    target=server.serve_forever,
+                    name="cudavox-http-server",
+                    daemon=True,
+                )
+                server_thread.start()
+            url = f"http://127.0.0.1:{server.server_address[1]}/"
+            logger.info("HTML 转写工作台已启动: %s", url)
+            status.configure(text=f"工作台已启动：\n{url}")
+            opened = webbrowser.open_new(url)
+            if not opened:
+                messagebox.showinfo("工作台已启动", f"请在浏览器中打开：\n{url}", parent=root)
+        except Exception as exc:
+            logger.exception("HTML 转写工作台启动失败")
+            messagebox.showerror("启动失败", str(exc), parent=root)
+
+    def close_app() -> None:
+        nonlocal closing, shutdown_thread
+        if closing:
+            return
+        closing = True
+        start_button.configure(state="disabled")
+        exit_button.configure(state="disabled")
+        status.configure(text="正在关闭本地服务并退出……")
+
+        def shutdown_server() -> None:
+            try:
+                if server is not None:
+                    server.shutdown()
+                    server.server_close()
+                    if server_thread is not None:
+                        server_thread.join(timeout=3)
+                logger.info("HTML 转写服务已关闭，应用退出。")
+            except Exception:
+                logger.exception("关闭 HTML 转写服务时发生错误")
+
+        if server is None:
+            root.destroy()
+        else:
+            shutdown_thread = threading.Thread(
+                target=shutdown_server,
+                name="cudavox-shutdown",
+                daemon=True,
+            )
+            shutdown_thread.start()
+
+            def finish_exit() -> None:
+                if shutdown_thread is not None and shutdown_thread.is_alive():
+                    root.after(50, finish_exit)
+                else:
+                    root.destroy()
+
+            root.after(50, finish_exit)
+
+    start_button = Button(
+        root,
+        text="启动音频识别 HTML 界面",
+        width=28,
+        height=2,
+        command=start_html,
+    )
+    start_button.pack(pady=6)
+    exit_button = Button(root, text="退出", width=28, command=close_app)
+    exit_button.pack(pady=6)
+    root.protocol("WM_DELETE_WINDOW", close_app)
+    root.after(300, start_html)
+
     try:
-        server.serve_forever()
+        root.mainloop()
     except KeyboardInterrupt:
-        pass
+        close_app()
     finally:
-        server.server_close()
+        if server is not None:
+            server.server_close()
     return 0
 
 

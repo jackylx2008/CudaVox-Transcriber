@@ -20,7 +20,9 @@
 - 日志统一写入 `logs/`，滚动保留，并对磁盘日志中的金额做脱敏
 - pyannote 返回异常结果时提供整段单说话人兜底，避免流程直接中断
 - 输出 `json / txt / srt`
-- 从历史转写结果中导出人工核对声纹样本
+- 在 HTML 审核页试听当前音频片段并手动标记说话人
+
+近期入口和交互更新：程序通过 `cudavox-transcriber.py` 启动轻量 GUI，随后自动打开 HTML 工作台。关闭浏览器页面后，可从 GUI 再次打开；退出 GUI 或关闭其窗口会关闭本机服务。转写与声纹样本导出不再提供 CLI 命令。
 
 项目专用的设计记录、更新日志和本地运行笔记放在 `docs/`。该目录只保存在本地，不纳入 Git 同步；面向仓库使用者的运行说明维护在本 README。
 
@@ -40,9 +42,7 @@
 当前代码大致分成下面几层：
 
 - 入口层：
-  [main.py](/d:/CloudStation/Python/Project/CudaVox-Transcriber/main.py)、
-  [Deprecated_main.py](/d:/CloudStation/Python/Project/CudaVox-Transcriber/Deprecated_main.py)、
-  [cli.py](/d:/CloudStation/Python/Project/CudaVox-Transcriber/FunASRNano/cli.py)
+  [cudavox-transcriber.py](cudavox-transcriber.py)（启动控制窗口和 HTML 工作台）
 - 编排层：
   [pipeline.py](/d:/CloudStation/Python/Project/CudaVox-Transcriber/FunASRNano/pipeline.py)
 - 模型适配层：
@@ -55,8 +55,6 @@
   [schemas.py](/d:/CloudStation/Python/Project/CudaVox-Transcriber/FunASRNano/schemas.py)
 - 转写读写层：
   [transcript_io.py](/d:/CloudStation/Python/Project/CudaVox-Transcriber/FunASRNano/transcript_io.py)
-- 后处理脚本：
-  [export_voiceprint_samples.py](/d:/CloudStation/Python/Project/CudaVox-Transcriber/scripts/export_voiceprint_samples.py)
 
 ## 核心数据模型
 
@@ -83,7 +81,7 @@
 
 注意：
 
-- 目前仓库里还没有单独暴露“根据 SRT 切音频”的命令行脚本
+- 当前通过 HTML 工作台进行交互，不提供转写或导出命令行入口
 - 但底层能力已经具备：`load_srt_segments(...)` 可读字幕，`cut_audio_clip(...)` 可按时间切音频
 - 后续如果要加这个工作流，建议新增独立脚本，而不是继续塞进现有 `pipeline.py`
 
@@ -136,8 +134,10 @@ HUGGINGFACE_TOKEN=hf_xxx
 启动 HTML 转写工作台：
 
 ```powershell
-python main.py
+python cudavox-transcriber.py
 ```
+
+启动后先显示一个小型控制窗口，并自动打开浏览器和本机服务。“启动音频识别 HTML 界面”按钮可在关闭浏览器页面后重新打开页面；服务线程正常时会复用，不会重复启动。关闭浏览器只关闭页面，服务继续运行。点击“退出”或控制窗口右上角关闭，会停止本机服务并结束后台处理进程。
 
 页面支持选择单个或多个本地音频，也支持选择音频文件夹；输入音频由浏览器上传到本机临时工作区。处理完成后，页面将结果写入用户选择的本地输出文件夹。输入和输出位置不再从 `config.yaml` 或 env 文件读取。
 
@@ -146,7 +146,7 @@ python main.py
 日志文件：
 
 - 保留原始分散日志，例如入口日志、`qwen_asr_server.err.log`、`llama_server.err.log`
-- 运行 `main.py` 时，主要 INFO 级运行记录会同时写入 `log/main.log`
+- 运行 `cudavox-transcriber.py` 时，主要 INFO 级运行记录会同时写入 `log/main.log`
 
 本地 AI：
 
@@ -159,29 +159,11 @@ python main.py
 ```powershell
 $env:DEVICE="cuda:0"
 $env:ASR_BACKEND="funasr"
-python main.py --input ".\input\2026-03-25 21_50_00.mp3"
+python cudavox-transcriber.py
 
 $env:ASR_BACKEND="sensevoice"
-python main.py --input ".\input\2026-03-25 21_50_00.mp3"
+python cudavox-transcriber.py
 ```
-
-## 声纹样本导出
-
-导出人工核对声纹的人声样本：
-
-```powershell
-python .\scripts\export_voiceprint_samples.py
-```
-
-默认行为：
-
-- 扫描 `output/` 下所有转写结果 JSON
-- 基于 `raw_segments` 按 `speaker_id` 导出最多 3 段样本
-- 跳过空文本片段
-- 只导出单段时长不少于 10 秒的片段
-- 从原始 `input_file` 重新切出 `wav`
-- 输出目录为 `output/voiceprint_samples/`
-- 同时生成 `output/voiceprint_samples/voiceprint_samples.csv`
 
 ## 输出目录
 
@@ -190,9 +172,8 @@ python .\scripts\export_voiceprint_samples.py
 - `output/<音频名>/<音频名>.json`
 - `output/<音频名>/<音频名>.txt`
 - `output/<音频名>/<音频名>.srt`
-- `output/voiceprints/speakers.json`
-- `output/voiceprints/<speaker_id>.npy`
-- `output/voiceprint_samples/`
+- `voiceprints/speakers.json`
+- `voiceprints/<speaker_id>.npy`
 
 ## JSON 输出说明
 
@@ -222,7 +203,7 @@ speaker_0002=李四
 - 使用格式 `speaker_id=姓名`
 - 一行一个映射，方便人工维护
 - 只需要维护 `speaker_id` 到姓名的对应关系，不要手动改 `.npy` 文件名
-- 程序启动时会自动先加载 [common.env](/d:/CloudStation/Python/Project/CudaVox-Transcriber/common.env)，再加载 `voiceprint_name_map.env`，并把这个映射同步到 `output/voiceprints/speakers.json`
+- 程序启动时会自动先加载 [common.env](/d:/CloudStation/Python/Project/CudaVox-Transcriber/common.env)，再加载 `voiceprint_name_map.env`，并把这个映射同步到 `voiceprints/speakers.json`
 - 后续输出的 `json / txt / srt` 会直接带上这个姓名
 
 如果映射里写了不存在的 `speaker_id`，程序会跳过并在日志里提示。
@@ -231,7 +212,7 @@ speaker_0002=李四
 
 HTML 工作台会在项目根目录的 `.cudavox/recordings.json` 维护已处理音频索引。每条记录以原始音频文件的 SHA-256 为键，并保存来源路径、处理时间和转写 JSON 路径，便于在后续启动工作台时重新打开已完成的结果。相同文件改名后仍可由哈希识别；重新编码后的音频字节不同，会作为新文件记录。
 
-`.cudavox/` 是运行时数据库目录，已加入 `.gitignore`。全局声纹数据库放在 `.cudavox/voiceprints/`（`speakers.json` 和 `.npy`），避免把声纹向量和个人数据提交到代码仓库。
+`voiceprints/` 是项目根目录下的全局声纹数据库（`speakers.json` 和 `.npy`），已加入 `.gitignore`，避免把声纹向量和个人数据提交到代码仓库。数据库路径由 `VOICEPRINT_DB_DIR` 配置，默认值为 `./voiceprints`。HTML 工作台的音频历史索引仍保存在 `.cudavox/recordings.json`。
 
 在“当前录音声纹标注”页面，每个本地说话人可以选择：
 
@@ -267,14 +248,7 @@ HTML 工作台会在项目根目录的 `.cudavox/recordings.json` 维护已处�
 
 ## 后续扩展建议
 
-如果继续沿当前重构方向扩展，建议按内部工作流增加脚本，而不是继续让 `pipeline.py` 变胖：
-
-- `transcribe_audio.py`
-  内部入口，负责“音频 -> TranscriptDocument”
-- `cut_audio_by_srt.py`
-  负责“读取 SRT -> 切音频”
-- `export_voiceprint_samples.py`
-  负责“历史结果 -> 声纹人工复核样本”
+后续功能继续集成到 HTML 工作台，不新增 CLI 入口。
 
 ## 参考资料
 

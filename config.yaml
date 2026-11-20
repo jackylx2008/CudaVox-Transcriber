@@ -90,7 +90,7 @@ campp:
   named_similarity_threshold: ${CAMPP_NAMED_SIMILARITY_THRESHOLD:-0.64}
   named_similarity_margin: ${CAMPP_NAMED_SIMILARITY_MARGIN:-0.08}
   named_min_samples: ${CAMPP_NAMED_MIN_SAMPLES:-5}
-  db_dir: ${VOICEPRINT_DB_DIR:-./output/voiceprints}
+  db_dir: ${VOICEPRINT_DB_DIR:-./voiceprints}
   metadata_file: ${VOICEPRINT_METADATA_FILE:-speakers.json}
   speaker_prefix: ${VOICEPRINT_SPEAKER_PREFIX:-speaker_}
   min_profile_seconds: ${VOICEPRINT_MIN_PROFILE_SECONDS:-1.5}

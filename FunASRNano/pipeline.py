@@ -61,9 +61,15 @@ class CudaVoxPipeline:
         self.progress_callback = None
         self.text_processor.progress_callback = self._notify_progress
 
-    def _notify_progress(self, stage: str, message: str, **details) -> None:
+    def _notify_progress(
+        self,
+        stage: str,
+        message: str,
+        details: dict | None = None,
+        **extra_details,
+    ) -> None:
         if self.progress_callback is not None:
-            self.progress_callback(stage, message, details)
+            self.progress_callback(stage, message, {**(details or {}), **extra_details})
 
     def _probe_duration(self, input_file: Path) -> float | None:
         ffmpeg_path = self.settings.app.ffmpeg_bin

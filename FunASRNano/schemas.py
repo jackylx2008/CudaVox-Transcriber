@@ -125,7 +125,7 @@ class CamppSettings:
     named_similarity_threshold: float = 0.64
     named_similarity_margin: float = 0.08
     named_min_samples: int = 5
-    db_dir: str = "./output/voiceprints"
+    db_dir: str = "./voiceprints"
     metadata_file: str = "speakers.json"
     speaker_prefix: str = "speaker_"
     speaker_name_map: dict[str, str] = field(default_factory=dict)

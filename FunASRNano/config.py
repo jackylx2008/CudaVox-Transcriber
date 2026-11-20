@@ -175,6 +175,9 @@ def load_settings(
         pipeline=PipelineSettings(**_drop_empty(data.get("pipeline", {}))),
         output=OutputSettings(**_drop_empty(data.get("output", {}))),
     )
+    voiceprint_db_dir = Path(settings.campp.db_dir).expanduser()
+    if not voiceprint_db_dir.is_absolute():
+        settings.campp.db_dir = str((config_file.resolve().parent / voiceprint_db_dir).resolve())
     raw_input_files = os.getenv("INPUT_FILES", "").strip()
     if raw_input_files:
         settings.app.input_files = _parse_input_files(raw_input_files)
