@@ -14,6 +14,7 @@ import json
 import hashlib
 import mimetypes
 import shutil
+import subprocess
 import threading
 import webbrowser
 from datetime import datetime
@@ -267,7 +268,7 @@ class Handler(SimpleHTTPRequestHandler):
                 item = self._find_item(str(data.get("id", "")))
                 if item is None:
                     raise ValueError("当前任务中没有找到这条音频记录。")
-                self._save_marks(item, data.get("decisions", {}))
+                self._save_marks(item, data.get("decisions", {}), data.get("segment_assignments", {}))
                 self._json_response({"saved": True})
             except Exception as exc:
                 self._json_response({"error": str(exc)}, status=400)
@@ -394,13 +395,12 @@ class Handler(SimpleHTTPRequestHandler):
             payload = json.loads(path.read_text(encoding="utf-8"))
             speakers = {}
             recommendations = payload.get("metadata", {}).get("voiceprint_recommendations", {})
-            for segment in payload.get("raw_segments", []):
+            for segment_index, segment in enumerate(payload.get("raw_segments", [])):
                 label = segment.get("speaker_label") or segment.get("local_speaker") or ""
                 if not label:
                     continue
                 info = speakers.setdefault(label, {"speaker": label, "samples": [], "recommendations": recommendations.get(label, [])})
-                if len(info["samples"]) < 3:
-                    info["samples"].append({"start": segment.get("start", 0), "end": segment.get("end", 0), "text": segment.get("text", "")})
+                info["samples"].append({"index": segment_index, "start": segment.get("start", 0), "end": segment.get("end", 0), "text": segment.get("text", ""), "assignment": payload.get("segment_assignments", {}).get(str(segment_index), label)})
             result.append({"id": item["id"], "name": Path(item["audio"]).name, "audio": item["audio"], "speakers": list(speakers.values()), "decisions": payload.get("speaker_review", {})})
         return result
 
@@ -489,8 +489,8 @@ class Handler(SimpleHTTPRequestHandler):
                 remaining -= len(chunk)
 
     @staticmethod
-    def _register_voiceprint(item: dict[str, str], payload: dict, local_speaker: str, name: str) -> str:
-        profile = payload.get("metadata", {}).get("voiceprint_profiles", {}).get(local_speaker)
+    def _register_voiceprint(item: dict[str, str], payload: dict, local_speaker: str, name: str, selected_indices: list[int], denoise: bool = False) -> str:
+        profile = None
         if not isinstance(profile, dict) or not profile.get("embedding") or not profile.get("audio_path"):
             from FunASRNano.audio import build_profile_wav, convert_to_wav
             from FunASRNano.config import load_settings
@@ -499,11 +499,11 @@ class Handler(SimpleHTTPRequestHandler):
 
             spans = [
                 (float(segment.get("start", 0)), float(segment.get("end", 0)))
-                for segment in payload.get("raw_segments", [])
-                if (segment.get("speaker_label") or segment.get("local_speaker", "")) == local_speaker
+                for index, segment in enumerate(payload.get("raw_segments", []))
+                if index in selected_indices and payload.get("segment_assignments", {}).get(str(index), segment.get("speaker_label") or segment.get("local_speaker", "")) == local_speaker
             ]
             if not spans:
-                raise ValueError(f"没有找到 {local_speaker} 的音频片段，无法生成声纹。")
+                raise ValueError(f"请先试听并勾选 {local_speaker} 的干净语音片段。")
             profile_dir = Path(item["json"]).parent / ".voiceprint_profiles"
             profile_dir.mkdir(parents=True, exist_ok=True)
             safe_label = "".join(char if char.isalnum() or char in "-_" else "_" for char in local_speaker)
@@ -513,9 +513,13 @@ class Handler(SimpleHTTPRequestHandler):
                 normalized_path = profile_dir / "source_normalized.wav"
                 convert_to_wav(item["audio"], normalized_path, ffmpeg_bin=load_settings().app.ffmpeg_bin)
             duration = build_profile_wav(normalized_path, spans, profile_audio_path)
-            if duration <= 0:
+            if duration < load_settings().campp.min_profile_seconds:
                 raise ValueError(f"{local_speaker} 的有效声纹音频时长不足。")
             settings = load_settings()
+            if denoise:
+                enhanced_path = profile_dir / f"{safe_label}_denoised.wav"
+                subprocess.run([settings.app.ffmpeg_bin, "-y", "-i", str(profile_audio_path), "-af", "afftdn=nr=8", str(enhanced_path)], check=True, capture_output=True)
+                profile_audio_path = enhanced_path
             settings.campp.db_dir = item["voiceprints"]
             store = VoiceprintStore(settings.campp, resolve_device(settings.device.preferred, settings.device.allow_cpu_fallback), logging.getLogger(__name__))
             embedding = store.extract_embedding(profile_audio_path)
@@ -574,12 +578,21 @@ class Handler(SimpleHTTPRequestHandler):
         return speaker_id
 
     @staticmethod
-    def _save_marks(item: dict[str, str], decisions) -> None:
+    def _save_marks(item: dict[str, str], decisions, segment_assignments=None) -> None:
         if not isinstance(decisions, dict):
             raise ValueError("说话人审核数据格式错误。")
         path = Path(item["json"])
         payload = json.loads(path.read_text(encoding="utf-8"))
         current = {segment.get("speaker_label") or segment.get("local_speaker", "") for segment in payload.get("raw_segments", [])}
+        if not isinstance(segment_assignments, dict):
+            raise ValueError("片段归属格式错误。")
+        assignments = {}
+        raw_segments = payload.get("raw_segments", [])
+        for key, label in segment_assignments.items():
+            if not str(key).isdigit() or int(key) >= len(raw_segments) or label not in current | {"noise"}:
+                raise ValueError("片段归属无效。")
+            assignments[str(key)] = label
+        payload["segment_assignments"] = assignments
         clean = {}
         for key, value in decisions.items():
             if key not in current or not isinstance(value, dict):
@@ -607,7 +620,10 @@ class Handler(SimpleHTTPRequestHandler):
                         temp_path.write_text(json.dumps(metadata, ensure_ascii=False, indent=2), encoding="utf-8")
                         temp_path.replace(metadata_path)
                 else:
-                    speaker_id = Handler._register_voiceprint(item, payload, key, mark)
+                    indices = value.get("sample_indices", [])
+                    if not isinstance(indices, list) or any(type(i) is not int or i < 0 for i in indices):
+                        raise ValueError("声纹样本选择无效。")
+                    speaker_id = Handler._register_voiceprint(item, payload, key, mark, indices, value.get("denoise") is True)
             clean[key] = {"status": status, "speaker_id": speaker_id if status in ("adopt", "register") else "",
                           "mark": mark}
         payload["speaker_review"] = clean
