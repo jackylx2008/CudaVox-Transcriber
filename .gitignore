@@ -3,6 +3,7 @@ output/
 .cudavox/
 input/
 logs/
+docs/
 
 # Local Python environment (project-specific)
 .conda/
