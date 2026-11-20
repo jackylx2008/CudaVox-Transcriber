@@ -1,5 +1,6 @@
 # Project runtime artifacts
 output/
+.cudavox/
 input/
 logs/
 

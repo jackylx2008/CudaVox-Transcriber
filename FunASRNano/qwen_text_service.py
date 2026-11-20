@@ -22,6 +22,11 @@ class QwenTextProcessor:
         self.logger = logger
         self.server_manager = server_manager
         self._server_checked = False
+        self.progress_callback = None
+
+    def _notify_progress(self, stage: str, message: str) -> None:
+        if self.progress_callback is not None:
+            self.progress_callback(stage, message, {})
 
     def shutdown(self) -> None:
         if self.server_manager is not None:
@@ -42,6 +47,7 @@ class QwenTextProcessor:
                     max_tokens=self.settings.segment_cleanup_max_tokens,
                 ).strip()
             except Exception as exc:
+                self._notify_progress("external_ai_error", "外部本地 AI 请求失败，保留原始文本")
                 self.logger.warning("Qwen3.6 片段整理失败，保留原始文本: %s", exc)
                 continue
             if cleaned:
@@ -61,6 +67,7 @@ class QwenTextProcessor:
                 max_tokens=self.settings.summary_max_tokens,
             ).strip()
         except Exception as exc:
+            self._notify_progress("external_ai_error", "外部本地 AI 摘要失败，已跳过")
             self.logger.warning("Qwen3.6 总结失败，跳过 summary metadata: %s", exc)
             return ""
 
@@ -78,6 +85,7 @@ class QwenTextProcessor:
                 max_tokens=self.settings.structured_max_tokens,
             ).strip()
         except Exception as exc:
+            self._notify_progress("external_ai_error", "外部本地 AI 结构化输出失败，已跳过")
             self.logger.warning("Qwen3.6 结构化输出失败，跳过 structured metadata: %s", exc)
             return None
 
@@ -102,7 +110,9 @@ class QwenTextProcessor:
         return transcript
 
     def _chat(self, prompt: str, max_tokens: int) -> str:
+        self._notify_progress("external_ai_connect", "正在连接外部本地 AI 服务")
         self._ensure_server()
+        self._notify_progress("external_ai", "已连接外部本地 AI 服务，正在处理文本")
         payload = {
             "model": self.settings.model,
             "temperature": self.settings.temperature,
@@ -129,6 +139,7 @@ class QwenTextProcessor:
             error_body = exc.read().decode("utf-8", errors="replace")
             raise RuntimeError(f"HTTP {exc.code}: {error_body}") from exc
 
+        self._notify_progress("external_ai_done", "外部本地 AI 文本处理完成")
         return self._extract_message_content(json.loads(response_body))
 
     def _headers(self) -> dict[str, str]:

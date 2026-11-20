@@ -134,62 +134,26 @@ HUGGINGFACE_TOKEN=hf_xxx
 
 ## 运行方式
 
-在 [common.env](/d:/CloudStation/Python/Project/CudaVox-Transcriber/common.env) 里指定待处理文件：
-
-```env
-INPUT_FILES=.\input\2026-03-16 17_54_59_example.mp3
-```
-
-多个文件可用英文分号、逗号或换行分隔：
-
-```env
-INPUT_FILES=.\input\a.mp3;.\input\b.wav
-```
-
-直接运行：
+启动 HTML 转写工作台：
 
 ```powershell
 python main.py
 ```
 
-如果 `INPUT_FILES` 为空，才会回退为处理整个 `input/` 目录。
+页面支持选择单个或多个本地音频，也支持选择音频文件夹；输入音频由浏览器上传到本机临时工作区。处理完成后，页面将结果写入用户选择的本地输出文件夹。输入和输出位置不再从 `config.yaml` 或 env 文件读取。
 
-指定单个音频：
-
-```powershell
-python main.py --input ".\input\2026-03-25 21_50_00.mp3"
-```
-
-指定配置文件：
-
-```powershell
-python main.py --config .\config.yaml
-```
-
-也可以用模块方式：
-
-```powershell
-python -m FunASRNano --input ".\input\2026-03-25 21_50_00.mp3"
-```
-
-兼容旧入口：
-
-```powershell
-python .\Deprecated_main.py --input ".\input\2026-03-25 21_50_00.mp3"
-```
-
-`Deprecated_main.py` is deprecated. New commands should use `main.py`. `scripts/transcribe_audio.py` is kept as an internal workflow entrypoint and should not be used as the documented project entry.
+模型、ASR 和声纹参数仍由 `config.yaml` 与 `common.env` 提供。外部 AI 管理程序需先启动 OpenAI 兼容服务，本项目仅连接该服务，不启动或停止其进程。
 
 日志文件：
 
 - 保留原始分散日志，例如入口日志、`qwen_asr_server.err.log`、`llama_server.err.log`
 - 运行 `main.py` 时，主要 INFO 级运行记录会同时写入 `log/main.log`
 
-Qwen3.6 llama.cpp 服务生命周期：
+本地 AI：
 
-- `LLAMACPP_AUTOSTART=true` 时，如果 8080 服务未启动，程序会自动启动 `llama-server`
-- 默认只关闭本次自动启动的 `llama-server`
-- 如果需要运行结束后也关闭已经存在的 8080 服务，设置 `LLAMACPP_SHUTDOWN_EXISTING_ON_EXIT=true`
+- 由外部程序启动并管理服务
+- 本项目在需要文本处理时检查健康状态并发送 API 请求
+- 服务地址与 API Key 仍由 `config.yaml` / `common.env` 配置
 
 切换 ASR backend：
 
@@ -263,6 +227,20 @@ speaker_0002=李四
 - 后续输出的 `json / txt / srt` 会直接带上这个姓名
 
 如果映射里写了不存在的 `speaker_id`，程序会跳过并在日志里提示。
+
+## 历史音频与人工声纹审核
+
+HTML 工作台会在项目根目录的 `.cudavox/recordings.json` 维护已处理音频索引。每条记录以原始音频文件的 SHA-256 为键，并保存来源路径、处理时间和转写 JSON 路径，便于在后续启动工作台时重新打开已完成的结果。相同文件改名后仍可由哈希识别；重新编码后的音频字节不同，会作为新文件记录。
+
+`.cudavox/` 是运行时数据库目录，已加入 `.gitignore`。全局声纹数据库放在 `.cudavox/voiceprints/`（`speakers.json` 和 `.npy`），避免把声纹向量和个人数据提交到代码仓库。
+
+在“当前录音声纹标注”页面，每个本地说话人可以选择：
+
+- **待审核**：不更改现有说话人归属。
+- **采用已有声纹**：从当前声纹库检索并选择一个已保存身份，应用到该录音对应的全部片段。
+- **不采用已有声纹**：清除该录音片段的全局声纹身份，保留本录音的本地说话人标签和人工标记。
+
+新转写结果默认使用本地 `speaker_label`，不自动匹配、创建或更新全局声纹。保存审核后会回写转写 JSON 的 `segments` 和 `raw_segments`，并重新生成对应 TXT、SRT。人工审核只修改当前录音结果，不会将该录音 embedding 自动合并进全局声纹样本。
 
 ## 配置说明
 

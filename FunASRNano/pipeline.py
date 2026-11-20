@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import logging
 import shutil
+import subprocess
+import time
 from collections import defaultdict
 from dataclasses import replace
 from pathlib import Path
@@ -30,7 +32,7 @@ class CudaVoxPipeline:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
         level = getattr(logging, settings.app.log_level.upper(), logging.INFO)
-        setup_logger(log_level=level, reset_log=True)
+        setup_logger(log_level=level, entry_name="main")
         self.logger = get_logger(__name__)
         self.device = resolve_device(
             settings.device.preferred,
@@ -56,6 +58,37 @@ class CudaVoxPipeline:
             server_manager=self.llamacpp_server,
         )
         self.voiceprints = VoiceprintStore(settings.campp, self.device, self.logger)
+        self.progress_callback = None
+        self.text_processor.progress_callback = self._notify_progress
+
+    def _notify_progress(self, stage: str, message: str, **details) -> None:
+        if self.progress_callback is not None:
+            self.progress_callback(stage, message, details)
+
+    def _probe_duration(self, input_file: Path) -> float | None:
+        ffmpeg_path = self.settings.app.ffmpeg_bin
+        ffprobe = Path(ffmpeg_path).with_name("ffprobe.exe" if ffmpeg_path.lower().endswith(".exe") else "ffprobe")
+        command = str(ffprobe) if ffprobe.is_absolute() or ffprobe.parent != Path(".") else "ffprobe"
+        try:
+            result = subprocess.run(
+                [command, "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", str(input_file)],
+                check=True, capture_output=True, text=True, timeout=15,
+            )
+            return float(result.stdout.strip())
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return None
+
+    @staticmethod
+    def _gpu_memory() -> dict[str, float | None]:
+        try:
+            import torch
+            if torch.cuda.is_available():
+                total = torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory
+                reserved = torch.cuda.memory_reserved(torch.cuda.current_device())
+                return {"used_gb": round(reserved / (1024 ** 3), 2), "total_gb": round(total / (1024 ** 3), 2)}
+        except Exception:
+            pass
+        return {"used_gb": None, "total_gb": None}
 
     def process_file(self, input_path: str | Path) -> dict[str, str]:
         input_file = Path(input_path)
@@ -65,29 +98,55 @@ class CudaVoxPipeline:
         normalized_wav = temp_dir / f"{stem}_normalized.wav"
 
         self.logger.info("开始处理: %s", input_file)
+        duration = self._probe_duration(input_file)
+        self._notify_progress("audio", "已识别到音频", file=input_file.name, duration_seconds=duration)
+        preprocess_started = time.perf_counter()
+        self._notify_progress("preprocess", "正在进行音频预处理", file=input_file.name)
         self.logger.debug("输出目录: %s, 临时目录: %s", output_dir.resolve(), temp_dir.resolve())
         convert_to_wav(
             input_file,
             normalized_wav,
             ffmpeg_bin=self.settings.app.ffmpeg_bin,
         )
+        preprocess_seconds = time.perf_counter() - preprocess_started
+        self._notify_progress(
+            "preprocess_done", "音频预处理完成", file=input_file.name,
+            elapsed_seconds=round(preprocess_seconds, 1), duration_seconds=duration,
+        )
 
+        diarization_started = time.perf_counter()
+        self._notify_progress("diarization", "正在识别说话人", file=input_file.name)
         segments = self.diarizer.diarize(normalized_wav)
         self.logger.info("说话人分离完成: %s 个片段", len(segments))
+        self._notify_progress(
+            "diarization_done", f"说话人识别完成，得到 {len(segments)} 个片段",
+            file=input_file.name, segments=len(segments),
+            elapsed_seconds=round(time.perf_counter() - diarization_started, 1),
+        )
         for index, segment in enumerate(segments, start=1):
             speaker_label = segment.speaker_label or f"speaker_{index:04d}"
             segment_path = temp_dir / f"segment_{index:04d}_{speaker_label}.wav"
             extract_wav_segment(normalized_wav, segment.start, segment.end, segment_path)
             segment.segment_audio_path = str(segment_path)
 
+        voiceprint_started = time.perf_counter()
+        self._notify_progress("voiceprint", "正在匹配本录音中的说话人声纹", file=input_file.name, speakers=len({segment.speaker_label for segment in segments}))
         identities = self._resolve_voiceprints(
             normalized_wav=normalized_wav,
             segments=segments,
             temp_dir=temp_dir,
             source_file=input_file.name,
         )
+        self._notify_progress(
+            "voiceprint_done", f"声纹匹配完成，当前录音涉及 {len(identities)} 位说话人",
+            file=input_file.name, speakers=len(identities),
+            elapsed_seconds=round(time.perf_counter() - voiceprint_started, 1),
+        )
 
-        for segment in segments:
+        segment_total = len(segments)
+        asr_started = time.perf_counter()
+        self._notify_progress("asr_start", "开始 FunASR 音频转写", file=input_file.name, total=segment_total, percent=0, gpu=self._gpu_memory())
+        for segment_index, segment in enumerate(segments, start=1):
             speaker_label = segment.speaker_label
             identity = identities.get(speaker_label)
             if identity is None:
@@ -96,6 +155,12 @@ class CudaVoxPipeline:
             if segment.segment_audio_path:
                 segment.raw_text = self.asr_backend.transcribe(segment.segment_audio_path)
                 segment.text = segment.raw_text
+            self._notify_progress(
+                "asr_progress", f"已完成 {segment_index}/{segment_total}",
+                file=input_file.name, completed=segment_index, total=segment_total,
+                percent=round(segment_index * 100 / max(segment_total, 1)),
+                gpu=self._gpu_memory(), elapsed_seconds=round(time.perf_counter() - asr_started, 1),
+            )
             segment.speaker_id = identity.speaker_id
             segment.speaker_name = identity.speaker_name
             segment.speaker_similarity = identity.similarity
@@ -154,6 +219,7 @@ class CudaVoxPipeline:
             settings=self.settings.output,
             logger=self.logger,
         )
+        self._notify_progress("file_done", f"当前音频处理完成：{input_file.name}", file=input_file.name, outputs=list(written_files.values()))
 
         if self.settings.app.cleanup_temp:
             shutil.rmtree(temp_dir, ignore_errors=True)
@@ -175,41 +241,12 @@ class CudaVoxPipeline:
         for segment in segments:
             grouped[segment.speaker_label].append((segment.start, segment.end))
 
-        self.logger.info("开始声纹归一化匹配，本地说话人数=%s", len(grouped))
+        self.logger.info("等待人工审核声纹归属，本地说话人数=%s", len(grouped))
         identities = {}
-        for speaker_label, spans in grouped.items():
-            profile_path = temp_dir / f"profile_{speaker_label}.wav"
-            total_seconds = build_profile_wav(
-                normalized_wav,
-                spans,
-                profile_path,
-                max_duration_seconds=self.settings.campp.max_profile_audio_seconds,
-            )
-            if total_seconds < self.settings.campp.min_profile_seconds:
-                self.logger.warning(
-                    "说话人 %s 可用时长不足 %.2fs，改用临时身份。",
-                    speaker_label,
-                    self.settings.campp.min_profile_seconds,
-                )
-                identities[speaker_label] = self.voiceprints.create_transient_identity(
-                    speaker_label
-                )
-                continue
-
-            embedding = self.voiceprints.extract_embedding(profile_path)
-            identity = self.voiceprints.match_or_register(
-                embedding=embedding,
-                source_file=source_file,
-                local_speaker=speaker_label,
-            )
-            identities[speaker_label] = identity
-            self.logger.info(
-                "说话人 %s 归属为 %s，相似度=%s，新建=%s",
-                speaker_label,
-                identity.speaker_id,
-                identity.similarity,
-                identity.is_new,
-            )
+        for speaker_label in grouped:
+            # Keep initial transcription identity local; global voiceprint adoption
+            # is an explicit action in the review page.
+            identities[speaker_label] = self.voiceprints.create_transient_identity(speaker_label)
         return identities
 
     def _merge_segments(
