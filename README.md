@@ -16,8 +16,14 @@
 - 跨音频尽量复用同一个说话人 ID
 - 默认使用专用 ASR 后端 `FunASR`，可通过配置切换到 `SenseVoice`
 - 可选使用 `Qwen3.6` 做整文件摘要和结构化输出
+- Llama.cpp 服务支持配置 API Key；健康检查和模型列表请求会携带认证信息
+- 日志统一写入 `logs/`，滚动保留，并对磁盘日志中的金额做脱敏
+- pyannote 返回异常结果时提供整段单说话人兜底，避免流程直接中断
 - 输出 `json / txt / srt`
 - 从历史转写结果中导出人工核对声纹样本
+
+最近更新记录见 [更新日志](docs/更新日志.md)。本地 AI 环境配置见
+[本地 AI 运行环境](docs/LOCAL_AI_RUNTIME_SETUP.md)。
 
 ## 主流程
 
@@ -243,7 +249,7 @@ JSON 仍兼容原有字段，同时补充了更通用的字段，便于后续新
 如果你希望转写结果直接显示人名，而不是 `speaker_0001` 这类 ID，可以单独放到私密文件 `voiceprint_name_map.env` 里：
 
 ```text
-speaker_0001=张三
+speaker_0001=罗亚
 speaker_0002=李四
 ```
 

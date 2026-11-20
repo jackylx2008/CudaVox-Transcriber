@@ -196,8 +196,12 @@ class LlamaCppServerManager:
 
     def _is_ready(self) -> bool:
         try:
-            self._request_json(self._health_url(), timeout=3)
-            models = self._request_json(self._url("models"), timeout=3)
+            self._request_json(
+                self._health_url(), timeout=3, api_key=self.settings.api_key
+            )
+            models = self._request_json(
+                self._url("models"), timeout=3, api_key=self.settings.api_key
+            )
         except Exception:
             return False
         model_ids = self._extract_model_ids(models)
@@ -239,8 +243,10 @@ class LlamaCppServerManager:
         return f"{self.settings.base_url.rstrip('/')}/{endpoint.lstrip('/')}"
 
     @staticmethod
-    def _request_json(url: str, timeout: int) -> Any:
-        with urllib.request.urlopen(url, timeout=timeout) as response:
+    def _request_json(url: str, timeout: int, api_key: str = "") -> Any:
+        headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+        request = urllib.request.Request(url, headers=headers)
+        with urllib.request.urlopen(request, timeout=timeout) as response:
             return json.loads(response.read().decode("utf-8"))
 
     @staticmethod

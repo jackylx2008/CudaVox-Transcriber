@@ -91,15 +91,15 @@ Add Qwen text post-processing config:
 
 ```yaml
 qwen_text:
-  enabled: ${QWEN_TEXT_ENABLED:-true}
-  base_url: ${QWEN_LLM_BASE_URL:-http://127.0.0.1:8080/v1}
-  model: ${QWEN_LLM_MODEL:-Qwen3.6-27B-Q4_K_M}
-  enable_segment_cleanup: ${QWEN_ENABLE_SEGMENT_CLEANUP:-false}
-  enable_summary: ${QWEN_ENABLE_SUMMARY:-true}
-  enable_structured_output: ${QWEN_ENABLE_STRUCTURED_OUTPUT:-true}
-  segment_cleanup_max_tokens: ${QWEN_SEGMENT_CLEANUP_MAX_TOKENS:-256}
-  summary_max_tokens: ${QWEN_SUMMARY_MAX_TOKENS:-1024}
-  summary_input_max_chars: ${QWEN_SUMMARY_INPUT_MAX_CHARS:-12000}
+  enabled: ${LLAMACPP_TEXT_ENABLED:-true}
+  base_url: ${LLAMACPP_BASE_URL:-http://127.0.0.1:8080/v1}
+  model: ${LLAMACPP_MODEL:-Qwen3.6-27B-Q4_K_M}
+  enable_segment_cleanup: ${LLAMACPP_ENABLE_SEGMENT_CLEANUP:-false}
+  enable_summary: ${LLAMACPP_ENABLE_SUMMARY:-true}
+  enable_structured_output: ${LLAMACPP_ENABLE_STRUCTURED_OUTPUT:-true}
+  segment_cleanup_max_tokens: ${LLAMACPP_SEGMENT_CLEANUP_MAX_TOKENS:-256}
+  summary_max_tokens: ${LLAMACPP_SUMMARY_MAX_TOKENS:-1024}
+  summary_input_max_chars: ${LLAMACPP_SUMMARY_INPUT_MAX_CHARS:-12000}
 ```
 
 ## Code Changes
@@ -216,9 +216,9 @@ Post-processing modes:
 
 Default policy:
 
-- `QWEN_ENABLE_SEGMENT_CLEANUP=false`
-- `QWEN_ENABLE_SUMMARY=true`
-- `QWEN_ENABLE_STRUCTURED_OUTPUT=true`
+- `LLAMACPP_ENABLE_SEGMENT_CLEANUP=false`
+- `LLAMACPP_ENABLE_SUMMARY=true`
+- `LLAMACPP_ENABLE_STRUCTURED_OUTPUT=true`
 
 Reason: segment-by-segment cleanup is expensive and can change meaning if there is too little context. Whole-file post-processing gives Qwen3.6 more context and fewer requests.
 
@@ -300,9 +300,9 @@ Default production-like run:
 ```powershell
 $env:DEVICE="cuda:0"
 $env:ASR_BACKEND="funasr"
-$env:QWEN_ENABLE_SEGMENT_CLEANUP="false"
-$env:QWEN_ENABLE_SUMMARY="true"
-$env:QWEN_ENABLE_STRUCTURED_OUTPUT="true"
+$env:LLAMACPP_ENABLE_SEGMENT_CLEANUP="false"
+$env:LLAMACPP_ENABLE_SUMMARY="true"
+$env:LLAMACPP_ENABLE_STRUCTURED_OUTPUT="true"
 python main.py --input ".\input\2026-05-25 16_14_10.mp3"
 ```
 
@@ -311,7 +311,7 @@ Fast ASR-only run:
 ```powershell
 $env:DEVICE="cuda:0"
 $env:ASR_BACKEND="funasr"
-$env:QWEN_TEXT_ENABLED="false"
+$env:LLAMACPP_TEXT_ENABLED="false"
 python main.py --input ".\input\2026-05-25 16_14_10.mp3"
 ```
 

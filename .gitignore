@@ -1,7 +1,7 @@
 # Project runtime artifacts
 output/
 input/
-log/
+logs/
 
 # Local Python environment (project-specific)
 .conda/
@@ -138,8 +138,11 @@ celerybeat.pid
 # Environments
 .env
 common.env
+*.env
 voiceprint_name_map.env
 .venv
+temp/
+voiceprints/
 env/
 venv/
 ENV/

@@ -41,23 +41,24 @@ sensevoice:
   trust_remote_code: ${SENSEVOICE_TRUST_REMOTE_CODE:-true}
 
 qwen_text:
-  enabled: ${QWEN_TEXT_ENABLED:-true}
-  base_url: ${QWEN_LLM_BASE_URL:-http://127.0.0.1:8080/v1}
-  model: ${QWEN_LLM_MODEL:-Qwen3.6-27B-Q4_K_M}
-  api_key: ${QWEN_API_KEY:-}
-  request_timeout_seconds: ${QWEN_TEXT_REQUEST_TIMEOUT_SECONDS:-60}
-  temperature: ${QWEN_TEMPERATURE:-0}
-  enable_segment_cleanup: ${QWEN_ENABLE_SEGMENT_CLEANUP:-false}
-  enable_summary: ${QWEN_ENABLE_SUMMARY:-true}
-  enable_structured_output: ${QWEN_ENABLE_STRUCTURED_OUTPUT:-true}
-  segment_cleanup_max_tokens: ${QWEN_SEGMENT_CLEANUP_MAX_TOKENS:-256}
-  summary_max_tokens: ${QWEN_SUMMARY_MAX_TOKENS:-1024}
-  structured_max_tokens: ${QWEN_STRUCTURED_MAX_TOKENS:-1024}
-  summary_input_max_chars: ${QWEN_SUMMARY_INPUT_MAX_CHARS:-12000}
+  enabled: ${LLAMACPP_TEXT_ENABLED:-true}
+  base_url: ${LLAMACPP_BASE_URL:-http://127.0.0.1:8080/v1}
+  model: ${LLAMACPP_MODEL:-Qwen3.6-27B-Q4_K_M}
+  api_key: ${LLAMACPP_API_KEY:-}
+  request_timeout_seconds: ${LLAMACPP_TIMEOUT_SEC:-60}
+  temperature: ${LLAMACPP_TEMPERATURE:-0}
+  enable_segment_cleanup: ${LLAMACPP_ENABLE_SEGMENT_CLEANUP:-false}
+  enable_summary: ${LLAMACPP_ENABLE_SUMMARY:-true}
+  enable_structured_output: ${LLAMACPP_ENABLE_STRUCTURED_OUTPUT:-true}
+  segment_cleanup_max_tokens: ${LLAMACPP_SEGMENT_CLEANUP_MAX_TOKENS:-256}
+  summary_max_tokens: ${LLAMACPP_SUMMARY_MAX_TOKENS:-1024}
+  structured_max_tokens: ${LLAMACPP_STRUCTURED_MAX_TOKENS:-1024}
+  summary_input_max_chars: ${LLAMACPP_SUMMARY_INPUT_MAX_CHARS:-12000}
 
 llamacpp:
   base_url: ${LLAMACPP_BASE_URL:-http://127.0.0.1:8080/v1}
   model: ${LLAMACPP_MODEL:-Qwen3.6-27B-Q4_K_M}
+  api_key: ${LLAMACPP_API_KEY:-}
   autostart: ${LLAMACPP_AUTOSTART:-false}
   shutdown_existing_on_exit: ${LLAMACPP_SHUTDOWN_EXISTING_ON_EXIT:-false}
   server_path: ${LLAMACPP_SERVER_PATH:-}

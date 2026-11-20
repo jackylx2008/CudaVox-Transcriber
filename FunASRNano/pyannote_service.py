@@ -67,6 +67,12 @@ class PyannoteDiarizer:
             "uri": Path(audio_path).stem,
         }
 
+    @staticmethod
+    def _audio_duration_seconds(pipeline_input) -> float:
+        waveform = pipeline_input["waveform"]
+        sample_rate = pipeline_input["sample_rate"]
+        return float(waveform.shape[-1]) / float(sample_rate)
+
     def diarize(self, audio_path: str | Path) -> list[TranscriptSegment]:
         kwargs = {}
         if self.settings.num_speakers is not None:
@@ -105,6 +111,20 @@ class PyannoteDiarizer:
             or getattr(result, "speaker_diarization", None)
             or result
         )
+        if not hasattr(annotation, "itertracks"):
+            duration = self._audio_duration_seconds(pipeline_input)
+            self.logger.warning(
+                "pyannote 未返回标准分段结果，改用整段音频作为单说话人片段: duration=%.3fs",
+                duration,
+            )
+            return [
+                TranscriptSegment(
+                    start=0.0,
+                    end=round(duration, 3),
+                    speaker_label="SPEAKER_00",
+                    source="diarization_fallback",
+                )
+            ]
 
         segments: list[TranscriptSegment] = []
         for turn, _, speaker in annotation.itertracks(yield_label=True):

@@ -86,7 +86,7 @@ def _parse_speaker_name_map(raw_value: str) -> dict[str, str]:
         if ":" not in item:
             raise ValueError(
                 "VOICEPRINT_NAME_MAP 格式错误，必须使用 speaker_id:姓名，例如 "
-                "speaker_0001:张三;speaker_0002:李四"
+                "speaker_0001:罗亚;speaker_0002:李四"
             )
         speaker_id, speaker_name = item.split(":", 1)
         speaker_id = speaker_id.strip()
@@ -117,7 +117,7 @@ def _parse_speaker_name_map_file(file_path: Path) -> dict[str, str]:
         if "=" not in line:
             raise ValueError(
                 f"{file_path.name} 第 {line_number} 行格式错误，必须使用 "
-                "speaker_id=姓名，例如 speaker_0001=张三"
+                "speaker_id=姓名，例如 speaker_0001=罗亚"
             )
 
         speaker_id, speaker_name = line.split("=", 1)
