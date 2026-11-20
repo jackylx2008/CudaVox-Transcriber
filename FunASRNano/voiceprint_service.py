@@ -178,6 +178,17 @@ class VoiceprintStore:
             transient=True,
         )
 
+    def recommend_matches(self, embedding, limit: int = 3) -> list[dict[str, Any]]:
+        """Return likely existing identities without changing the voiceprint store."""
+        return [
+            {
+                "speaker_id": str(candidate["speaker_id"]),
+                "speaker_name": str(candidate["info"].get("speaker_name") or candidate["speaker_id"]),
+                "similarity": round(float(candidate["score"]), 4),
+            }
+            for candidate in self._rank_candidates(embedding)[:max(0, limit)]
+        ]
+
     def _create_new(
         self,
         embedding,
@@ -243,6 +254,16 @@ class VoiceprintStore:
         cached = self._embedding_cache.get(cache_key)
         if cached is not None:
             return cached
+        if not path.is_file():
+            info = next(
+                (speaker for speaker in self.metadata.get("speakers", {}).values()
+                 if Path(str(speaker.get("embedding_path", ""))).resolve() == path.resolve()),
+                None,
+            )
+            if info and info.get("embedding") is not None:
+                embedding = np.asarray(info["embedding"], dtype=np.float32)
+                self._embedding_cache[cache_key] = embedding
+                return embedding
         embedding = np.load(path)
         self._embedding_cache[cache_key] = embedding
         return embedding

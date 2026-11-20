@@ -137,10 +137,11 @@ class CudaVoxPipeline:
 
         voiceprint_started = time.perf_counter()
         self._notify_progress("voiceprint", "正在匹配本录音中的说话人声纹", file=input_file.name, speakers=len({segment.speaker_label for segment in segments}))
-        identities = self._resolve_voiceprints(
+        identities, voiceprint_recommendations, voiceprint_profiles = self._resolve_voiceprints(
             normalized_wav=normalized_wav,
             segments=segments,
             temp_dir=temp_dir,
+            output_dir=output_dir,
             source_file=input_file.name,
         )
         self._notify_progress(
@@ -205,6 +206,8 @@ class CudaVoxPipeline:
             ),
             "raw_segment_count": len(raw_segments),
             "output_segment_count": len(merged_segments),
+            "voiceprint_recommendations": voiceprint_recommendations,
+            "voiceprint_profiles": voiceprint_profiles,
         }
         if summary:
             metadata["summary"] = summary
@@ -241,6 +244,7 @@ class CudaVoxPipeline:
         normalized_wav: Path,
         segments: list[TranscriptSegment],
         temp_dir: Path,
+        output_dir: Path,
         source_file: str,
     ):
         grouped: dict[str, list[tuple[float, float]]] = defaultdict(list)
@@ -249,11 +253,30 @@ class CudaVoxPipeline:
 
         self.logger.info("等待人工审核声纹归属，本地说话人数=%s", len(grouped))
         identities = {}
+        recommendations = {}
+        profiles = {}
         for speaker_label in grouped:
-            # Keep initial transcription identity local; global voiceprint adoption
-            # is an explicit action in the review page.
+            profile_dir = ensure_dir(output_dir / ".voiceprint_profiles")
+            safe_label = "".join(char if char.isalnum() or char in "-_" else "_" for char in speaker_label)
+            profile_path = profile_dir / f"{safe_label}.wav"
+            profile_seconds = build_profile_wav(
+                normalized_wav,
+                grouped[speaker_label],
+                profile_path,
+            )
+            if profile_seconds > 0:
+                embedding = self.voiceprints.extract_embedding(profile_path)
+                recommendations[speaker_label] = self.voiceprints.recommend_matches(embedding)
+                profiles[speaker_label] = {
+                    "embedding": embedding.tolist(),
+                    "audio_path": str(profile_path.resolve()),
+                    "duration_seconds": round(profile_seconds, 3),
+                }
+            else:
+                recommendations[speaker_label] = []
+            # Keep the detected identity local until a person confirms a recommendation.
             identities[speaker_label] = self.voiceprints.create_transient_identity(speaker_label)
-        return identities
+        return identities, recommendations, profiles
 
     def _merge_segments(
         self,

@@ -13,6 +13,7 @@ import logging
 import json
 import hashlib
 import mimetypes
+import shutil
 import threading
 import webbrowser
 from datetime import datetime
@@ -32,6 +33,8 @@ LOGS: list[str] = []
 UI_EVENTS: list[dict] = []
 LOG_LOCK = threading.Lock()
 JOB = {"running": False, "error": "", "done": 0, "total": 0}
+STOP_REQUESTED = threading.Event()
+VOICEPRINT_DB_LOCK = threading.Lock()
 CURRENT_ITEMS: list[dict[str, str]] = []
 RECORDING_DB = ROOT / ".cudavox" / "recordings.json"
 
@@ -128,6 +131,18 @@ class Handler(SimpleHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(payload)
             return
+        if self.path == "/api/voiceprints":
+            self._json_response({"speakers": self._voiceprint_library()})
+            return
+        if self.path.startswith("/api/voiceprint-audio"):
+            from urllib.parse import parse_qs, urlparse
+            speaker_id = parse_qs(urlparse(self.path).query).get("id", [""])[0]
+            audio_path = self._voiceprint_profile_path(speaker_id)
+            if audio_path is None or not audio_path.is_file():
+                self.send_error(404, "没有找到该说话人的特征音频")
+                return
+            self._serve_audio(audio_path)
+            return
         if self.path.startswith("/api/review/items"):
             self._json_response({"items": self._review_items()})
             return
@@ -181,6 +196,40 @@ class Handler(SimpleHTTPRequestHandler):
                     self.wfile.write(chunk)
                     remaining -= len(chunk)
             return
+        if self.path.startswith("/api/preview"):
+            from urllib.parse import parse_qs, urlparse
+            audio_path = Path(parse_qs(urlparse(self.path).query).get("path", [""])[0]).expanduser()
+            if not audio_path.is_file():
+                self.send_error(404, "音频文件不存在")
+                return
+            size = audio_path.stat().st_size
+            byte_range = self.headers.get("Range", "")
+            start, end, status = 0, size - 1, 200
+            if byte_range.startswith("bytes="):
+                try:
+                    left, right = byte_range[6:].split("-", 1)
+                    start, end = int(left or 0), min(int(right) if right else size - 1, size - 1)
+                    status = 206
+                except ValueError:
+                    self.send_error(416)
+                    return
+                if start > end or start >= size:
+                    self.send_error(416)
+                    return
+            self.send_response(status)
+            self.send_header("Content-Type", mimetypes.guess_type(audio_path.name)[0] or "application/octet-stream")
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Content-Length", str(end - start + 1))
+            if status == 206:
+                self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+            self.end_headers()
+            with audio_path.open("rb") as source:
+                source.seek(start)
+                remaining = end - start + 1
+                while remaining and (chunk := source.read(min(1024 * 256, remaining))):
+                    self.wfile.write(chunk)
+                    remaining -= len(chunk)
+            return
         if self.path.startswith("/api/logs"):
             try:
                 after = int(self.path.split("after=", 1)[1]) if "after=" in self.path else 0
@@ -201,11 +250,12 @@ class Handler(SimpleHTTPRequestHandler):
             root = Tk()
             root.withdraw()
             root.attributes("-topmost", True)
+            root.update_idletasks()
             if self.path.endswith("select-files"):
-                selection = filedialog.askopenfilenames(title="选择音频文件", filetypes=[("音频文件", "*.wav *.mp3 *.m4a *.flac *.aac *.ogg"), ("所有文件", "*.*")])
+                selection = filedialog.askopenfilenames(parent=root, title="选择音频文件", filetypes=[("音频文件", "*.wav *.mp3 *.m4a *.flac *.aac *.ogg"), ("所有文件", "*.*")])
                 value = list(selection)
             else:
-                selection = filedialog.askdirectory(title="选择音频文件夹" if self.path.endswith("select-folder") else "选择输出文件夹")
+                selection = filedialog.askdirectory(parent=root, title="选择音频文件夹" if self.path.endswith("select-folder") else "选择输出文件夹")
                 value = selection or ""
             root.destroy()
             self._json_response({"selection": value})
@@ -222,6 +272,14 @@ class Handler(SimpleHTTPRequestHandler):
             except Exception as exc:
                 self._json_response({"error": str(exc)}, status=400)
             return
+        if self.path == "/api/stop":
+            if JOB["running"]:
+                STOP_REQUESTED.set()
+                JOB["stage"] = "正在停止转写…"
+                self._json_response({"stopping": True})
+            else:
+                self._json_response({"stopping": False})
+            return
         if self.path != "/api/transcribe":
             self.send_error(404)
             return
@@ -237,6 +295,7 @@ class Handler(SimpleHTTPRequestHandler):
             with LOG_LOCK:
                 LOGS.clear()
                 UI_EVENTS.clear()
+            STOP_REQUESTED.clear()
             JOB.update(running=True, error="", done=0, total=0, stage="等待处理", completed=0, segments=0, percent=0, gpu={})
             threading.Thread(target=self._run_job, args=(inputs, output_dir), daemon=True).start()
             self._json_response({"started": True})
@@ -263,8 +322,12 @@ class Handler(SimpleHTTPRequestHandler):
             with LOG_LOCK:
                 CURRENT_ITEMS.clear()
             for path in files:
+                if STOP_REQUESTED.is_set():
+                    break
                 pipeline.logger.info("任务进度：%s/%s，处理 %s", JOB['done'] + 1, len(files), path)
                 result = pipeline.process_file(path)
+                if STOP_REQUESTED.is_set():
+                    break
                 json_file = result.get("json")
                 if json_file:
                     file_hash = _file_hash(path)
@@ -278,8 +341,12 @@ class Handler(SimpleHTTPRequestHandler):
                 JOB["done"] += 1
             pipeline.logger.info("全部完成，结果目录：%s", output_dir.resolve())
         except Exception as exc:
-            JOB["error"] = str(exc)
-            logging.getLogger(__name__).exception("HTML 转写任务失败")
+            if STOP_REQUESTED.is_set():
+                JOB["error"] = ""
+                JOB["stage"] = "转写已停止"
+            else:
+                JOB["error"] = str(exc)
+                logging.getLogger(__name__).exception("HTML 转写任务失败")
         finally:
             JOB["running"] = False
 
@@ -293,6 +360,8 @@ class Handler(SimpleHTTPRequestHandler):
 
     @staticmethod
     def _record_progress(stage: str, message: str, details: dict) -> None:
+        if STOP_REQUESTED.is_set():
+            raise RuntimeError("用户已停止转写")
         now = datetime.now()
         event = {"time": now.strftime("%Y-%m-%d %H:%M:%S"), "stage": stage, "message": message, **details}
         with LOG_LOCK:
@@ -324,11 +393,12 @@ class Handler(SimpleHTTPRequestHandler):
                 continue
             payload = json.loads(path.read_text(encoding="utf-8"))
             speakers = {}
+            recommendations = payload.get("metadata", {}).get("voiceprint_recommendations", {})
             for segment in payload.get("raw_segments", []):
                 label = segment.get("speaker_label") or segment.get("local_speaker") or ""
                 if not label:
                     continue
-                info = speakers.setdefault(label, {"speaker": label, "samples": []})
+                info = speakers.setdefault(label, {"speaker": label, "samples": [], "recommendations": recommendations.get(label, [])})
                 if len(info["samples"]) < 3:
                     info["samples"].append({"start": segment.get("start", 0), "end": segment.get("end", 0), "text": segment.get("text", "")})
             result.append({"id": item["id"], "name": Path(item["audio"]).name, "audio": item["audio"], "speakers": list(speakers.values()), "decisions": payload.get("speaker_review", {})})
@@ -347,6 +417,163 @@ class Handler(SimpleHTTPRequestHandler):
             return []
 
     @staticmethod
+    def _voiceprint_db_dir() -> Path:
+        return Path(load_settings().campp.db_dir).expanduser().resolve()
+
+    @classmethod
+    def _voiceprint_library(cls) -> list[dict]:
+        metadata_path = cls._voiceprint_db_dir() / "speakers.json"
+        if not metadata_path.is_file():
+            return []
+        try:
+            speakers = json.loads(metadata_path.read_text(encoding="utf-8")).get("speakers", {})
+        except (OSError, json.JSONDecodeError):
+            return []
+        result = []
+        for speaker_id, info in speakers.items():
+            profile_path = Path(info.get("profile_audio", ""))
+            result.append({
+                "speaker_id": str(speaker_id),
+                "speaker_name": str(info.get("speaker_name") or speaker_id),
+                "mark": str(info.get("mark") or ""),
+                "num_samples": int(info.get("num_samples", 1)),
+                "profile_available": profile_path.is_file(),
+            })
+        return result
+
+    @classmethod
+    def _voiceprint_profile_path(cls, speaker_id: str) -> Path | None:
+        if not speaker_id or Path(speaker_id).name != speaker_id:
+            return None
+        metadata_path = cls._voiceprint_db_dir() / "speakers.json"
+        try:
+            info = json.loads(metadata_path.read_text(encoding="utf-8")).get("speakers", {}).get(speaker_id)
+        except (OSError, json.JSONDecodeError):
+            return None
+        if not info or not info.get("profile_audio"):
+            return None
+        db_dir = cls._voiceprint_db_dir()
+        profile_path = Path(info["profile_audio"]).resolve()
+        if not profile_path.is_relative_to(db_dir):
+            return None
+        return profile_path
+
+    def _serve_audio(self, audio_path: Path) -> None:
+        size = audio_path.stat().st_size
+        byte_range = self.headers.get("Range", "")
+        start, end, status = 0, size - 1, 200
+        if byte_range.startswith("bytes="):
+            try:
+                left, right = byte_range[6:].split("-", 1)
+                start = int(left or 0)
+                end = min(int(right) if right else size - 1, size - 1)
+                status = 206
+            except ValueError:
+                self.send_error(416)
+                return
+            if start > end or start >= size:
+                self.send_error(416)
+                return
+        self.send_response(status)
+        self.send_header("Content-Type", mimetypes.guess_type(audio_path.name)[0] or "application/octet-stream")
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", str(end - start + 1))
+        if status == 206:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+        self.end_headers()
+        with audio_path.open("rb") as source:
+            source.seek(start)
+            remaining = end - start + 1
+            while remaining and (chunk := source.read(min(1024 * 256, remaining))):
+                self.wfile.write(chunk)
+                remaining -= len(chunk)
+
+    @staticmethod
+    def _register_voiceprint(item: dict[str, str], payload: dict, local_speaker: str, name: str) -> str:
+        profile = payload.get("metadata", {}).get("voiceprint_profiles", {}).get(local_speaker)
+        if not isinstance(profile, dict) or not profile.get("embedding") or not profile.get("audio_path"):
+            from FunASRNano.audio import build_profile_wav, convert_to_wav
+            from FunASRNano.config import load_settings
+            from FunASRNano.runtime import resolve_device
+            from FunASRNano.voiceprint_service import VoiceprintStore
+
+            spans = [
+                (float(segment.get("start", 0)), float(segment.get("end", 0)))
+                for segment in payload.get("raw_segments", [])
+                if (segment.get("speaker_label") or segment.get("local_speaker", "")) == local_speaker
+            ]
+            if not spans:
+                raise ValueError(f"没有找到 {local_speaker} 的音频片段，无法生成声纹。")
+            profile_dir = Path(item["json"]).parent / ".voiceprint_profiles"
+            profile_dir.mkdir(parents=True, exist_ok=True)
+            safe_label = "".join(char if char.isalnum() or char in "-_" else "_" for char in local_speaker)
+            profile_audio_path = profile_dir / f"{safe_label}.wav"
+            normalized_path = Path(str(payload.get("normalized_wav", "")))
+            if not normalized_path.is_file():
+                normalized_path = profile_dir / "source_normalized.wav"
+                convert_to_wav(item["audio"], normalized_path, ffmpeg_bin=load_settings().app.ffmpeg_bin)
+            duration = build_profile_wav(normalized_path, spans, profile_audio_path)
+            if duration <= 0:
+                raise ValueError(f"{local_speaker} 的有效声纹音频时长不足。")
+            settings = load_settings()
+            settings.campp.db_dir = item["voiceprints"]
+            store = VoiceprintStore(settings.campp, resolve_device(settings.device.preferred, settings.device.allow_cpu_fallback), logging.getLogger(__name__))
+            embedding = store.extract_embedding(profile_audio_path)
+            profile = {
+                "embedding": embedding.tolist(),
+                "audio_path": str(profile_audio_path.resolve()),
+                "duration_seconds": round(duration, 3),
+            }
+            payload.setdefault("metadata", {}).setdefault("voiceprint_profiles", {})[local_speaker] = profile
+        profile_source = Path(profile["audio_path"])
+        if not profile_source.is_file():
+            raise ValueError(f"声纹特征音频不存在：{profile_source}")
+        import numpy as np
+
+        db_dir = Path(item["voiceprints"])
+        db_dir.mkdir(parents=True, exist_ok=True)
+        metadata_path = db_dir / "speakers.json"
+        with VOICEPRINT_DB_LOCK:
+            try:
+                metadata = json.loads(metadata_path.read_text(encoding="utf-8")) if metadata_path.is_file() else {"speakers": {}}
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"声纹库 JSON 格式错误：{metadata_path}") from exc
+            speakers = metadata.setdefault("speakers", {})
+            index = 1
+            while f"speaker_{index:04d}" in speakers:
+                index += 1
+            speaker_id = f"speaker_{index:04d}"
+            profile_dir = db_dir / "profiles"
+            profile_dir.mkdir(parents=True, exist_ok=True)
+            profile_audio = profile_dir / f"{speaker_id}.wav"
+            shutil.copy2(profile_source, profile_audio)
+            embedding = np.asarray(profile["embedding"], dtype=np.float32).tolist()
+            embedding_path = db_dir / f"{speaker_id}.npy"
+            np.save(embedding_path, np.asarray(embedding, dtype=np.float32))
+            now = datetime.now().astimezone().isoformat(timespec="seconds")
+            speakers[speaker_id] = {
+                "speaker_id": speaker_id,
+                "speaker_name": name,
+                "mark": name,
+                "local_speaker_first_seen": local_speaker,
+                "embedding": embedding,
+                "embedding_path": str(embedding_path.resolve()),
+                "profile_audio": str(profile_audio.resolve()),
+                "num_samples": 1,
+                "created_at": now,
+                "updated_at": now,
+                "source_files": [str(Path(item["audio"]).resolve())],
+            }
+            temp_path = metadata_path.with_suffix(".json.tmp")
+            temp_path.write_text(json.dumps(metadata, ensure_ascii=False, indent=2), encoding="utf-8")
+            temp_path.replace(metadata_path)
+        logging.getLogger(__name__).info(
+            "已登记新声纹：%s，名称=%s，特征音频=%s，特征数据=%s，库文件=%s",
+            speaker_id, name, profile_audio.resolve(), embedding_path.resolve(), metadata_path.resolve(),
+        )
+        return speaker_id
+
+    @staticmethod
     def _save_marks(item: dict[str, str], decisions) -> None:
         if not isinstance(decisions, dict):
             raise ValueError("说话人审核数据格式错误。")
@@ -358,22 +585,40 @@ class Handler(SimpleHTTPRequestHandler):
             if key not in current or not isinstance(value, dict):
                 continue
             status = value.get("status", "pending")
-            if status not in ("pending", "adopt", "reject"):
+            if status not in ("pending", "adopt", "reject", "register"):
                 raise ValueError(f"无效的声纹审核状态：{status}")
             speaker_id = str(value.get("speaker_id", "")).strip()
+            mark = str(value.get("mark", "")).strip()
             if status == "adopt" and speaker_id not in {v["speaker_id"] for v in Handler._voiceprints(item)}:
                 raise ValueError(f"声纹库中不存在说话人：{speaker_id}")
-            clean[key] = {"status": status, "speaker_id": speaker_id if status == "adopt" else "",
-                          "mark": str(value.get("mark", "")).strip()}
+            if status == "register":
+                if not mark:
+                    raise ValueError(f"请填写 {key} 的姓名或标记后再登记声纹。")
+                prior = payload.get("speaker_review", {}).get(key, {})
+                registered_ids = {v["speaker_id"] for v in Handler._voiceprints(item)}
+                if prior.get("status") == "register" and prior.get("speaker_id") in registered_ids:
+                    speaker_id = prior["speaker_id"]
+                    metadata_path = Path(item["voiceprints"]) / "speakers.json"
+                    with VOICEPRINT_DB_LOCK:
+                        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+                        metadata["speakers"][speaker_id]["speaker_name"] = mark
+                        metadata["speakers"][speaker_id]["mark"] = mark
+                        temp_path = metadata_path.with_suffix(".json.tmp")
+                        temp_path.write_text(json.dumps(metadata, ensure_ascii=False, indent=2), encoding="utf-8")
+                        temp_path.replace(metadata_path)
+                else:
+                    speaker_id = Handler._register_voiceprint(item, payload, key, mark)
+            clean[key] = {"status": status, "speaker_id": speaker_id if status in ("adopt", "register") else "",
+                          "mark": mark}
         payload["speaker_review"] = clean
         for collection in ("segments", "raw_segments"):
             for segment in payload.get(collection, []):
                 label = segment.get("speaker_label") or segment.get("local_speaker", "")
                 decision = clean.get(label, {})
-                if decision.get("status") == "adopt":
+                if decision.get("status") in ("adopt", "register"):
                     found = next((v for v in Handler._voiceprints(item) if v["speaker_id"] == decision["speaker_id"]), None)
                     segment["speaker_id"] = decision["speaker_id"]
-                    segment["speaker_name"] = found["speaker_name"] if found else decision["speaker_id"]
+                    segment["speaker_name"] = decision.get("mark") or (found["speaker_name"] if found else decision["speaker_id"])
                 elif decision.get("status") == "reject":
                     segment["speaker_id"] = label
                     segment["speaker_name"] = decision.get("mark") or label
@@ -390,8 +635,14 @@ class Handler(SimpleHTTPRequestHandler):
             text = segment.get("text", "")
             txt.extend([str(index), f"{start} --> {end}（{speaker}）" if speaker else f"{start} --> {end}", "", text, ""])
             srt.extend([str(index), f"{start} --> {end}", speaker, text, ""])
-        (path.parent / f"{stem}.txt").write_text("\n".join(txt).strip() + "\n", encoding="utf-8")
-        (path.parent / f"{stem}.srt").write_text("\n".join(srt).strip() + "\n", encoding="utf-8")
+        txt_path = path.parent / f"{stem}.txt"
+        srt_path = path.parent / f"{stem}.srt"
+        txt_path.write_text("\n".join(txt).strip() + "\n", encoding="utf-8")
+        srt_path.write_text("\n".join(srt).strip() + "\n", encoding="utf-8")
+        logging.getLogger(__name__).info(
+            "声纹审核已保存：JSON=%s，TXT=%s，SRT=%s",
+            path.resolve(), txt_path.resolve(), srt_path.resolve(),
+        )
 
 
 def main() -> int:
