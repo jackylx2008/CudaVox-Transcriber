@@ -8,19 +8,98 @@ body{padding:18px 24px 76px}.shell{max-width:1360px;display:grid;grid-template-c
 <section class="card"><h2>1 · 选择音频</h2><div class="row"><button id="pickFiles">选择文件</button><button id="pickFolder" class="secondary">选择文件夹</button></div><ul id="selected" class="list"><li>尚未选择音频</li></ul><div id="audioPreview" class="audio-preview" hidden><audio id="player" preload="metadata"></audio><div class="seek-row"><span id="currentTime">0:00</span><input id="seek" type="range" min="0" max="1000" value="0" aria-label="音频播放进度"><span id="totalTime">0:00</span></div><div class="row"><button id="back30" class="secondary skip" aria-label="后退 30 秒" title="后退 30 秒">⏪ 30</button><button id="playPause" class="icon-button" aria-label="播放" title="播放"><span class="icon">▶</span></button><button id="stopAudio" class="secondary icon-button" aria-label="停止" title="停止"><span class="icon">■</span></button><button id="forward30" class="secondary skip" aria-label="前进 30 秒" title="前进 30 秒">30 ⏩</button><span id="audioName" class="muted"></span></div></div></section>
 <section class="card output-card"><h2>2 · 选择结果位置</h2><button id="out" class="secondary">选择输出文件夹</button><p id="outName" class="path">尚未选择</p></section></div>
 <section class="card start-card"><h2>3 · 开始处理</h2><div class="row"><button id="run">开始转写</button><button id="stopJob" class="secondary" hidden>停止转写</button><span id="status" role="status" aria-live="polite">等待选择文件和输出位置</span></div>
-<div class="asrbox" id="asrbox" hidden><div><strong id="asrcount">已完成 0/0</strong> <span id="asrpercent">0%</span></div><div class="progress" style="margin:10px 0"><i id="bar"></i></div><div id="vram" class="muted">等待模型显存状态</div></div>
+<div class="asrbox" id="asrbox" hidden><div><strong id="asrcount">已完成 0/0</strong> <span id="asrpercent">0%</span></div><div class="progress" id="asrProgress" role="progressbar" aria-label="音频转写片段进度" aria-valuemin="0" aria-valuemax="100" style="margin:10px 0"><i id="bar"></i></div><div id="asrCurrent" role="status"></div><div id="asrTiming" class="muted"></div><div id="asrHint" class="muted"></div><div id="vram" class="muted">等待模型显存状态</div></div>
 <h3>处理阶段</h3><div id="events" aria-live="polite"></div></section></div></main></section><section id="reviewPanel" class="tab-panel frame-panel" hidden><iframe src="/review" title="声纹审核"></iframe></section><section id="libraryPanel" class="tab-panel library-panel" hidden><div class="library-heading"><h1>已有声纹数据库</h1><button id="refreshVoiceprints" class="secondary">刷新列表</button></div><p class="muted">查看已登记的声纹名称、标记，并试听保存的特征音频。</p><div id="voiceprintList"><p class="muted">正在读取声纹库…</p></div></section><nav class="sheet-tabs" role="tablist" aria-label="工作台页面"><button role="tab" aria-selected="true" data-panel="transcribePanel">选择文件识别</button><button role="tab" aria-selected="false" data-panel="reviewPanel">声纹审核</button><button role="tab" aria-selected="false" data-panel="libraryPanel">声纹数据库</button></nav>
 <script>
-const selected=document.querySelector('#selected'),player=document.querySelector('#player');let inputs=[],output='',cursor=0;
+const selected=document.querySelector('#selected'),player=document.querySelector('#player');let inputs=[],output='',cursor=0,asrState={},lastJob={},stopRequested=false,progressConnected=true;
 async function choose(endpoint){const r=await fetch(endpoint,{method:'POST'});return (await r.json()).selection}
 document.querySelector('#pickFiles').onclick=async()=>{inputs=await choose('/api/select-files');showInputs()};
 document.querySelector('#pickFolder').onclick=async()=>{const p=await choose('/api/select-folder');if(p)inputs=[p];showInputs()};
 function showInputs(){selected.replaceChildren();if(!inputs.length){selected.innerHTML='<li>尚未选择音频</li>';document.querySelector('#audioPreview').hidden=true;player.pause();player.removeAttribute('src');return}inputs.forEach(p=>{const li=document.createElement('li');li.textContent=p;selected.append(li)});player.pause();player.src=`/api/preview?path=${encodeURIComponent(inputs[0])}`;player.load();document.querySelector('#audioName').textContent=inputs[0].split(/[\\/]/).pop();document.querySelector('#audioPreview').hidden=false}
 function formatPlayerTime(value){if(!Number.isFinite(value)||value<0)return '0:00';const n=Math.floor(value),h=Math.floor(n/3600),m=Math.floor((n%3600)/60),s=n%60;return h?`${h}:${String(m).padStart(2,'0')}:${String(s).padStart(2,'0')}`:`${m}:${String(s).padStart(2,'0')}`}function updatePlayer(){document.querySelector('#currentTime').textContent=formatPlayerTime(player.currentTime);document.querySelector('#totalTime').textContent=formatPlayerTime(player.duration);document.querySelector('#seek').value=player.duration?String(Math.round(player.currentTime/player.duration*1000)):'0'}player.addEventListener('loadedmetadata',updatePlayer);player.addEventListener('timeupdate',updatePlayer);document.querySelector('#playPause').onclick=async()=>{const button=document.querySelector('#playPause'),icon=button.querySelector('.icon');if(player.paused){try{await player.play();button.setAttribute('aria-label','暂停');button.title='暂停';icon.textContent='Ⅱ'}catch(e){document.querySelector('#status').textContent=`无法播放音频：${e.message}`}}else{player.pause();button.setAttribute('aria-label','播放');button.title='播放';icon.textContent='▶'}};player.addEventListener('pause',()=>{const b=document.querySelector('#playPause');b.setAttribute('aria-label','播放');b.title='播放';b.querySelector('.icon').textContent='▶'});player.addEventListener('ended',()=>{player.currentTime=0;updatePlayer()});document.querySelector('#seek').oninput=e=>{if(player.duration)player.currentTime=player.duration*Number(e.target.value)/1000};document.querySelector('#stopAudio').onclick=()=>{player.pause();player.currentTime=0};document.querySelector('#back30').onclick=()=>{player.currentTime=Math.max(0,player.currentTime-30)};document.querySelector('#forward30').onclick=()=>{player.currentTime=Math.min(player.duration||Infinity,player.currentTime+30)};
 document.querySelector('#out').onclick=async()=>{output=await choose('/api/select-output');document.querySelector('#outName').textContent=output||'尚未选择'};
-document.querySelector('#run').onclick=async()=>{const status=document.querySelector('#status');if(!inputs.length||!output){status.textContent='请先选择音频和输出文件夹';return}try{document.querySelector('#events').replaceChildren();cursor=0;const r=await fetch('/api/transcribe',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({inputs,output})});const result=await r.json();if(!r.ok)throw new Error(result.error||'无法启动任务');document.querySelector('#run').hidden=true;document.querySelector('#stopJob').hidden=false;status.textContent='任务已启动';pollProgress()}catch(e){status.textContent=`启动失败：${e.message}`}};document.querySelector('#stopJob').onclick=async()=>{document.querySelector('#stopJob').disabled=true;await fetch('/api/stop',{method:'POST'});document.querySelector('#status').textContent='正在停止转写…'};
+document.querySelector('#run').onclick=async()=>{const status=document.querySelector('#status');if(!inputs.length||!output){status.textContent='请先选择音频和输出文件夹';return}try{document.querySelector('#events').replaceChildren();cursor=0;asrState={};document.querySelector('#asrbox').hidden=true;stopRequested=false;const r=await fetch('/api/transcribe',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({inputs,output})});const result=await r.json();if(!r.ok)throw new Error(result.error||'无法启动任务');document.querySelector('#run').hidden=true;document.querySelector('#stopJob').hidden=false;status.textContent='任务已启动'}catch(e){status.textContent=`启动失败：${e.message}`}};document.querySelector('#stopJob').onclick=async()=>{stopRequested=true;document.querySelector('#stopJob').disabled=true;await fetch('/api/stop',{method:'POST'});document.querySelector('#status').textContent='正在停止转写…'};
 function addStage(ev){const host=document.querySelector('#events'),row=document.createElement('div'),time=document.createElement('time'),text=document.createElement('p');row.className='stage';time.textContent=ev.time;text.textContent=ev.message;row.append(time,text);host.append(row);host.scrollTop=host.scrollHeight}
 function formatDuration(seconds){if(seconds==null)return '时长暂不可读';const n=Math.round(seconds),h=Math.floor(n/3600),m=Math.floor(n%3600/60),s=n%60;return h?`${h}小时${m}分${s}秒`:`${m}分${s}秒`}
-async function pollProgress(){try{const r=await fetch(`/api/logs?after=${cursor}`),d=await r.json();d.events.forEach(ev=>{cursor++;if(ev.stage==='asr_progress'||ev.stage==='asr_start'){document.querySelector('#asrbox').hidden=false;const done=ev.completed||0,total=ev.total||ev.segments||0,pct=ev.percent||0;document.querySelector('#asrcount').textContent=`已完成 ${done}/${total}`;document.querySelector('#asrpercent').textContent=`${pct}%`;document.querySelector('#bar').style.width=`${pct}%`;const g=ev.gpu||{};document.querySelector('#vram').textContent=g.used_gb==null?'暂时无法读取 本进程的 GPU 显存占用':`本进程显存：${g.used_gb} / ${g.total_gb} GB`;if(ev.stage==='asr_start')addStage({time:ev.time,message:`${ev.message}（共 ${total} 个片段）`})}else if(ev.stage==='audio'){addStage({time:ev.time,message:`识别到音频：${ev.file}，时长 ${formatDuration(ev.duration_seconds)}`})}else if(ev.stage==='preprocess_done'){addStage({time:ev.time,message:`${ev.message}，耗时 ${ev.elapsed_seconds} 秒`})}else if(ev.stage==='diarization_done'){addStage({time:ev.time,message:`${ev.message}，耗时 ${ev.elapsed_seconds} 秒`})}else{addStage(ev)}});if(d.job.running){document.querySelector('#status').textContent=d.job.stage||'处理中…';setTimeout(pollProgress,700)}else if(d.job.error){document.querySelector('#status').textContent=`处理失败：${d.job.error}`}else if(d.job.total){document.querySelector('#status').textContent=`处理完成：${d.job.done}/${d.job.total} 个音频`;}}catch(e){document.querySelector('#status').textContent=`进度读取失败：${e.message}`;setTimeout(pollProgress,1500)}}
+function renderAsr(){
+    const state=asrState,job=lastJob,box=document.querySelector('#asrbox');
+    box.hidden=!state.total;
+    if(box.hidden)return;
+    const now=Date.now()/1000,done=state.completed||0,total=state.total||0;
+    const pct=Math.min(100,Math.max(0,state.percent??(done*100/Math.max(total,1))));
+    document.querySelector('#asrcount').textContent=`已完成 ${done}/${total} 个片段`;
+    document.querySelector('#asrpercent').textContent=`${pct}%`;
+    document.querySelector('#bar').style.width=`${pct}%`;
+    document.querySelector('#asrProgress').setAttribute('aria-valuenow',String(pct));
+    const running=job.running,phase=state.phase;
+    let current=state.message||'等待转写进度';
+    if(phase==='asr_segment'){
+        current=`正在转写第 ${state.current}/${total} 个片段`;
+        if(state.segment_start!=null)current+=` · 音频 ${formatPlayerTime(state.segment_start)}–${formatPlayerTime(state.segment_end)}`;
+        if(running&&state.current_started_at)current+=` · 本片段已用 ${formatDuration(Math.max(0,now-state.current_started_at))}`;
+    }
+    document.querySelector('#asrCurrent').textContent=job.error?'转写已中断':current;
+    const elapsed=state.started_at?Math.max(0,(running?now:state.finished_at||state.updated_at)-state.started_at):state.elapsed_seconds||0;
+    let timing=`转写阶段已用 ${formatDuration(elapsed)}`;
+    if(running&&state.remaining_seconds>0){
+        const remaining=state.remaining_seconds-Math.max(0,now-state.updated_at);
+        timing+=remaining>0?` · 预计剩余约 ${formatDuration(remaining)}`:' · 正在重新估算剩余时间';
+    }else if(running&&done===0)timing+=' · 完成首个片段后估算剩余时间';
+    document.querySelector('#asrTiming').textContent=timing;
+    document.querySelector('#asrHint').textContent=!progressConnected?'暂时无法获取后台状态，正在重新连接。':job.error?`处理失败：${job.error}`:!running?'后台任务已结束':phase==='asr_loading'?'正在准备模型，尚未开始片段转写；此时完成数保持为 0。':'后台状态持续同步，完成数在每个片段结束后更新。';
+    const gpu=state.gpu||{};
+    document.querySelector('#vram').textContent=gpu.used_gb==null?'暂时无法读取本进程的 GPU 显存占用':`本进程显存：${gpu.used_gb} / ${gpu.total_gb} GB`;
+}
+async function pollProgress(){
+    let delay=1500;
+    try{
+        const r=await fetch(`/api/logs?after=${cursor}`,{cache:'no-store',signal:AbortSignal.timeout(10000)});
+        if(!r.ok)throw new Error(`HTTP ${r.status}`);
+        const d=await r.json();
+        progressConnected=true;
+        if(d.count<cursor){document.querySelector('#events').replaceChildren();asrState={};}
+        d.events.forEach(ev=>{
+            if(ev.stage.startsWith('asr_')){
+                const stamp=ev.timestamp||Date.parse(ev.time.replace(' ','T'))/1000;
+                if(ev.stage==='asr_start')asrState={started_at:stamp,completed:0};
+                asrState={...asrState,...ev,phase:ev.stage,updated_at:stamp};
+                if(ev.stage==='asr_segment'||ev.stage==='asr_loading')asrState.current_started_at=stamp;
+                if(ev.stage==='asr_start')addStage({...ev,message:`${ev.message}（共 ${ev.total} 个片段）`});
+                else if(ev.stage==='asr_loading'||ev.stage==='asr_done')addStage(ev);
+            }else if(ev.stage==='audio'){
+                asrState={};
+                addStage({...ev,message:`识别到音频：${ev.file}，时长 ${formatDuration(ev.duration_seconds)}`});
+            }else if(ev.stage==='preprocess_done'||ev.stage==='diarization_done'){
+                addStage({...ev,message:`${ev.message}，耗时 ${ev.elapsed_seconds} 秒`});
+            }else addStage(ev);
+        });
+        cursor=d.count;
+        const wasRunning=lastJob.running;
+        lastJob=d.job;
+        if(d.job.asr!==undefined)asrState=d.job.asr;
+        if(!d.job.running&&wasRunning)asrState.finished_at=Date.now()/1000;
+        document.querySelector('#run').hidden=!!d.job.running;
+        document.querySelector('#stopJob').hidden=!d.job.running;
+        document.querySelector('#stopJob').disabled=stopRequested;
+        if(!d.job.running)stopRequested=false;
+        if(d.job.running){
+            document.querySelector('#status').textContent=d.job.stage||'处理中…';delay=700;
+        }else if(d.job.error){
+            document.querySelector('#status').textContent=`处理失败：${d.job.error}`;
+        }else if(d.job.stage==='转写已停止'){
+            document.querySelector('#status').textContent='转写已停止';
+        }else if(d.job.total){
+            document.querySelector('#status').textContent=`处理完成：${d.job.done}/${d.job.total} 个音频`;
+        }
+        renderAsr();
+    }catch(e){
+        progressConnected=false;
+        document.querySelector('#status').textContent=`进度连接中断，正在重试：${e.message}`;
+        document.querySelector('#asrHint').textContent='暂时无法获取后台状态，正在重新连接。';
+    }
+    setTimeout(pollProgress,delay);
+}
+setInterval(renderAsr,1000);
+pollProgress();
 async function loadVoiceprintLibrary(){const host=document.querySelector('#voiceprintList');host.replaceChildren();try{const r=await fetch('/api/voiceprints'),data=await r.json(),speakers=data.speakers||[];if(!speakers.length){host.innerHTML='<p class="muted">声纹库目前没有登记记录。请先在“声纹审核”页登记说话人。</p>';return}speakers.forEach(s=>{const card=document.createElement('article');card.className='card voiceprint-card';const label=document.createElement('div'),name=document.createElement('div'),mark=document.createElement('div'),id=document.createElement('div');name.className='voiceprint-name';name.textContent=s.speaker_name;mark.className='voiceprint-mark';mark.textContent=s.mark?`标记：${s.mark}`:'暂无额外标记';id.className='muted';id.textContent=`${s.speaker_id} · ${s.num_samples} 个样本`;label.append(name,mark,id);card.append(label);if(s.profile_available){const audio=document.createElement('audio');audio.controls=true;audio.preload='none';audio.src=`/api/voiceprint-audio?id=${encodeURIComponent(s.speaker_id)}`;card.append(audio)}else{const absent=document.createElement('span');absent.className='muted';absent.textContent='未保存特征音频';card.append(absent)}host.append(card)})}catch(e){host.textContent=`读取声纹库失败：${e.message}`}}document.querySelectorAll('.sheet-tabs [role="tab"]').forEach(tab=>tab.onclick=()=>{document.querySelectorAll('.sheet-tabs [role="tab"]').forEach(item=>item.setAttribute('aria-selected',String(item===tab)));document.querySelectorAll('.tab-panel').forEach(panel=>panel.hidden=panel.id!==tab.dataset.panel);if(tab.dataset.panel==='libraryPanel')loadVoiceprintLibrary()});document.querySelector('#refreshVoiceprints').onclick=loadVoiceprintLibrary;
 </script></body></html>

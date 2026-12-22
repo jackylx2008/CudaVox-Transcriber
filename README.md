@@ -13,11 +13,11 @@
 - 使用 CUDA 运行中文语音识别
 - 使用 `pyannote.audio` 做说话人分离
 - 使用 `CAM++` 生成与持久化声纹
-- 跨音频尽量复用同一个说话人 ID
+- 跨音频提供已有声纹推荐，通过人工审核确认说话人身份
 - 默认使用专用 ASR 后端 `FunASR`，可通过配置切换到 `SenseVoice`
 - 可选使用 `Qwen3.6` 做整文件摘要和结构化输出
 - Llama.cpp 服务支持配置 API Key；健康检查和模型列表请求会携带认证信息
-- 日志统一写入 `logs/`，滚动保留，并对磁盘日志中的金额做脱敏
+- 日志统一写入 `logs/`，以 UTF-8 滚动保留；文件与控制台均保留原始日志内容
 - pyannote 返回异常结果时提供整段单说话人兜底，避免流程直接中断
 - 输出 `json / txt / srt`
 - 在 HTML 审核页试听当前音频片段并手动标记说话人
@@ -25,6 +25,14 @@
 近期入口和交互更新：程序通过 `cudavox-transcriber.py` 启动轻量 GUI，随后自动打开 HTML 工作台。关闭浏览器页面后，可从 GUI 再次打开；退出 GUI 或关闭其窗口会关闭本机服务。转写与声纹样本导出不再提供 CLI 命令。
 
 项目专用的设计记录、更新日志和本地运行笔记放在 `docs/`。该目录只保存在本地，不纳入 Git 同步；面向仓库使用者的运行说明维护在本 README。
+
+## 本次更新（2026-12-22）
+
+- 转写进度显示模型加载、当前片段及其音频时间范围、已完成数、百分比、耗时和预计剩余时间。
+- 页面刷新后从后台快照恢复进度；连接中断自动重试，任务失败显示错误，长任务日志截断后仍可继续读取进度。
+- FunASR 和 SenseVoice 在转写前显式准备模型，加载阶段与片段推理分别上报状态；失败片段不会计入完成数。
+- Windows Code Runner 在每次启动 Python 前合并系统、用户最新 PATH 与已有进程 PATH，并去重，解决安装 FFmpeg 后旧终端仍找不到命令的问题。
+- 文件日志与控制台使用相同格式，移除金额自动遮蔽。
 
 ## 主流程
 
@@ -44,17 +52,17 @@
 - 入口层：
   [cudavox-transcriber.py](cudavox-transcriber.py)（启动控制窗口和 HTML 工作台）
 - 编排层：
-  [pipeline.py](/d:/CloudStation/Python/Project/CudaVox-Transcriber/FunASRNano/pipeline.py)
+  [pipeline.py](FunASRNano/pipeline.py)
 - 模型适配层：
-  [funasr_service.py](/d:/CloudStation/Python/Project/CudaVox-Transcriber/FunASRNano/funasr_service.py)、
-  [pyannote_service.py](/d:/CloudStation/Python/Project/CudaVox-Transcriber/FunASRNano/pyannote_service.py)、
-  [voiceprint_service.py](/d:/CloudStation/Python/Project/CudaVox-Transcriber/FunASRNano/voiceprint_service.py)
+  [funasr_service.py](FunASRNano/funasr_service.py)、
+  [pyannote_service.py](FunASRNano/pyannote_service.py)、
+  [voiceprint_service.py](FunASRNano/voiceprint_service.py)
 - 通用音频工具：
-  [audio.py](/d:/CloudStation/Python/Project/CudaVox-Transcriber/FunASRNano/audio.py)
+  [audio.py](FunASRNano/audio.py)
 - 转写领域模型：
-  [schemas.py](/d:/CloudStation/Python/Project/CudaVox-Transcriber/FunASRNano/schemas.py)
+  [schemas.py](FunASRNano/schemas.py)
 - 转写读写层：
-  [transcript_io.py](/d:/CloudStation/Python/Project/CudaVox-Transcriber/FunASRNano/transcript_io.py)
+  [transcript_io.py](FunASRNano/transcript_io.py)
 
 ## 核心数据模型
 
@@ -65,7 +73,7 @@
 - `TranscriptDocument`
   统一表示一个音频文件的完整转写结果，包含 `segments`、`raw_segments`、输入音频路径、标准化音频路径和元数据
 
-这层模型定义在 [schemas.py](/d:/CloudStation/Python/Project/CudaVox-Transcriber/FunASRNano/schemas.py)。
+这层模型定义在 [schemas.py](FunASRNano/schemas.py)。
 
 兼容性说明：
 
@@ -74,7 +82,7 @@
 
 ## SRT 相关基础能力
 
-当前已经有一层可复用的 SRT 读写能力，位于 [transcript_io.py](/d:/CloudStation/Python/Project/CudaVox-Transcriber/FunASRNano/transcript_io.py)：
+当前已经有一层可复用的 SRT 读写能力，位于 [transcript_io.py](FunASRNano/transcript_io.py)：
 
 - 可把统一转写文档写出为 `json / txt / srt`
 - 可把已有 `SRT` 解析为 `TranscriptSegment` 列表
@@ -110,11 +118,14 @@ pip install -r requirements.txt
 
 ### 1. 安装 ffmpeg
 
-项目会用 `ffmpeg` 做音频标准化、片段切分和样本导出。
+项目会用 `ffmpeg` 做音频标准化、片段切分和样本导出，并用 `ffprobe` 读取时长。两者应安装到系统或用户 PATH 中；默认无需在 `common.env` 配置 FFmpeg 路径。
 
 ```powershell
 ffmpeg -version
+ffprobe -version
 ```
+
+FunASR 内部的音频读取也会直接调用 PATH 中的 `ffmpeg`。若安装后普通终端可运行而 VS Code 仍报找不到命令，请结束旧的项目进程再启动。项目的 `.vscode/settings.json` 已为 Code Runner 增加 PATH 刷新；在其他机器使用时，先将其中的 Python 解释器路径调整到本机环境。
 
 ### 2. 准备 Hugging Face Token
 
@@ -123,7 +134,7 @@ ffmpeg -version
 - 先接受 `pyannote/speaker-diarization-community-1` 的使用条款
 - 再创建 Hugging Face access token
 
-把 token 填到 [common.env](/d:/CloudStation/Python/Project/CudaVox-Transcriber/common.env)：
+把 token 填到 `common.env`：
 
 ```env
 HUGGINGFACE_TOKEN=hf_xxx
@@ -139,7 +150,9 @@ python cudavox-transcriber.py
 
 启动后先显示一个小型控制窗口，并自动打开浏览器和本机服务。“启动音频识别 HTML 界面”按钮可在关闭浏览器页面后重新打开页面；服务线程正常时会复用，不会重复启动。关闭浏览器只关闭页面，服务继续运行。点击“退出”或控制窗口右上角关闭，会停止本机服务并结束后台处理进程。
 
-页面支持选择单个或多个本地音频，也支持选择音频文件夹；输入音频由浏览器上传到本机临时工作区。处理完成后，页面将结果写入用户选择的本地输出文件夹。输入和输出位置不再从 `config.yaml` 或 env 文件读取。
+处理区会显示模型加载状态、正在转写的片段、已完成片段数、百分比和耗时，完成首个片段后按平均处理速度估算剩余时间。刷新页面会自动恢复后台进度；任务失败时会显示错误信息。进度百分比表示当前音频的片段转写进度，达到 100% 后仍可能需要整理文本并保存结果。
+
+页面支持选择单个或多个本地音频，也支持选择音频文件夹；输入位置通过本机文件选择对话框传给后台读取。处理完成后，页面将结果写入用户选择的本地输出文件夹。输入和输出位置不再从 `config.yaml` 或 env 文件读取。
 
 新录音的本地说话人会与已有声纹进行相似度排序，并在声纹审核页给出推荐身份。推荐仅供人工审核；可采用推荐身份、改选其他声纹，或选择“登记为新声纹”并填写姓名/标记。登记后，`voiceprints/speakers.json` 保存人名、标记、特征向量和特征音频路径，`voiceprints/<speaker_id>.npy` 保存匹配使用的向量文件，`voiceprints/profiles/<speaker_id>.wav` 保存特征音频。
 
@@ -151,8 +164,9 @@ python cudavox-transcriber.py
 
 日志文件：
 
-- 保留原始分散日志，例如入口日志、`qwen_asr_server.err.log`、`llama_server.err.log`
-- 运行 `cudavox-transcriber.py` 时，主要 INFO 级运行记录会同时写入 `log/main.log`
+- 启动器日志默认写入 `logs/cudavox-transcriber.log`；流水线初始化后使用 `logs/main.log`
+- 采用 UTF-8 滚动文件，每个日志文件上限 10 MiB，保留 5 个备份
+- 控制台与文件保留相同的原始日志内容，不再自动遮蔽金额
 
 本地 AI：
 
@@ -209,7 +223,7 @@ speaker_0002=李四
 - 使用格式 `speaker_id=姓名`
 - 一行一个映射，方便人工维护
 - 只需要维护 `speaker_id` 到姓名的对应关系，不要手动改 `.npy` 文件名
-- 程序启动时会自动先加载 [common.env](/d:/CloudStation/Python/Project/CudaVox-Transcriber/common.env)，再加载 `voiceprint_name_map.env`，并把这个映射同步到 `voiceprints/speakers.json`
+- 程序启动时会自动先加载 `common.env`，再加载 `voiceprint_name_map.env`，并把这个映射同步到 `voiceprints/speakers.json`
 - 后续输出的 `json / txt / srt` 会直接带上这个姓名
 
 如果映射里写了不存在的 `speaker_id`，程序会跳过并在日志里提示。
@@ -231,7 +245,7 @@ HTML 工作台会在项目根目录的 `.cudavox/recordings.json` 维护已处�
 
 ## 配置说明
 
-核心配置在 [config.yaml](/d:/CloudStation/Python/Project/CudaVox-Transcriber/config.yaml)，环境变量在 [common.env](/d:/CloudStation/Python/Project/CudaVox-Transcriber/common.env)。
+核心配置在 [config.yaml](config.yaml)，环境变量在 `common.env`。
 
 几个常用项：
 
@@ -252,6 +266,17 @@ HTML 工作台会在项目根目录的 `.cudavox/recordings.json` 维护已处�
 - `campp.named_similarity_threshold`: 对已命名说话人的跨音频复用阈值，默认 `0.64`
 - `pyannote.num_speakers`: 已知说话人数时可直接指定
 - `pipeline.merge_gap_seconds`: 合并相邻同说话人片段的时间间隔
+
+## 验证
+
+```powershell
+python -m unittest discover -s tests -v
+node tests/progress_ui.test.cjs
+```
+
+本次验证通过 3 项 Python 回归测试和前端脚本回归检查，覆盖模型加载与当前片段的可见性、失败片段计数、日志截断后的进度恢复，以及页面刷新、连接重试、错误显示和新任务重置。测试使用模拟模型和临时文件，未替代真实音频的完整 GPU 转写验收。
+
+FFmpeg 环境另以项目解释器验证音频标准化和 FunASR 音频读取。排查 `data_src` 未赋值错误时，应查看此前的音频读取异常：本机曾出现 TorchCodec 缺失后回退至 FFmpeg，但旧进程 PATH 找不到 FFmpeg 的情况。该二次异常来自 FunASR 的错误处理，本次未修改第三方包。
 
 ## 后续扩展建议
 

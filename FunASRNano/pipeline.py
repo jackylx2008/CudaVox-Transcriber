@@ -151,9 +151,19 @@ class CudaVoxPipeline:
         )
 
         segment_total = len(segments)
+        backend_name = "FunASR" if self.asr_backend.name == "funasr" else "SenseVoice"
+        self._notify_progress("asr_start", f"开始 {backend_name} 音频转写", file=input_file.name, total=segment_total, completed=0, percent=0, gpu=self._gpu_memory())
+        self._notify_progress("asr_loading", f"正在加载 {backend_name} 模型，首次加载可能较慢", file=input_file.name)
+        if segment_total:
+            self.asr_backend.prepare()
         asr_started = time.perf_counter()
-        self._notify_progress("asr_start", "开始 FunASR 音频转写", file=input_file.name, total=segment_total, percent=0, gpu=self._gpu_memory())
         for segment_index, segment in enumerate(segments, start=1):
+            self._notify_progress(
+                "asr_segment", f"正在转写第 {segment_index}/{segment_total} 个片段",
+                file=input_file.name, current=segment_index,
+                segment_start=segment.start, segment_end=segment.end,
+                elapsed_seconds=round(time.perf_counter() - asr_started, 1),
+            )
             speaker_label = segment.speaker_label
             identity = identities.get(speaker_label)
             if identity is None:
@@ -165,13 +175,15 @@ class CudaVoxPipeline:
             self._notify_progress(
                 "asr_progress", f"已完成 {segment_index}/{segment_total}",
                 file=input_file.name, completed=segment_index, total=segment_total,
-                percent=round(segment_index * 100 / max(segment_total, 1)),
+                percent=round(segment_index * 100 / max(segment_total, 1), 1),
                 gpu=self._gpu_memory(), elapsed_seconds=round(time.perf_counter() - asr_started, 1),
+                remaining_seconds=round((time.perf_counter() - asr_started) / segment_index * (segment_total - segment_index), 1),
             )
             segment.speaker_id = identity.speaker_id
             segment.speaker_name = identity.speaker_name
             segment.speaker_similarity = identity.similarity
 
+        self._notify_progress("asr_done", "音频转写完成，正在整理文本并保存结果", completed=segment_total, total=segment_total, percent=100, elapsed_seconds=round(time.perf_counter() - asr_started, 1), remaining_seconds=0)
         raw_segments = [replace(segment) for segment in segments]
         merged_segments = self._merge_segments(segments)
         try:

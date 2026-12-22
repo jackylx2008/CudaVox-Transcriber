@@ -16,6 +16,7 @@ import mimetypes
 import shutil
 import subprocess
 import threading
+import time
 import webbrowser
 from datetime import datetime
 from tkinter import Tk, filedialog
@@ -32,6 +33,7 @@ ROOT = Path(__file__).resolve().parent
 UI = ROOT / "web" / "index.html"
 LOGS: list[str] = []
 UI_EVENTS: list[dict] = []
+UI_EVENT_OFFSET = 0
 LOG_LOCK = threading.Lock()
 JOB = {"running": False, "error": "", "done": 0, "total": 0}
 STOP_REQUESTED = threading.Event()
@@ -237,7 +239,9 @@ class Handler(SimpleHTTPRequestHandler):
             except ValueError:
                 after = 0
             with LOG_LOCK:
-                payload = json.dumps({"events": UI_EVENTS[after:], "count": len(UI_EVENTS), "job": JOB}, ensure_ascii=False).encode("utf-8")
+                count = UI_EVENT_OFFSET + len(UI_EVENTS)
+                start = max(0, after - UI_EVENT_OFFSET) if after <= count else 0
+                payload = json.dumps({"events": UI_EVENTS[start:], "count": count, "job": JOB}, ensure_ascii=False).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(payload)))
@@ -247,6 +251,7 @@ class Handler(SimpleHTTPRequestHandler):
         self.send_error(404)
 
     def do_POST(self):
+        global UI_EVENT_OFFSET
         if self.path in ("/api/select-files", "/api/select-folder", "/api/select-output"):
             root = Tk()
             root.withdraw()
@@ -296,8 +301,9 @@ class Handler(SimpleHTTPRequestHandler):
             with LOG_LOCK:
                 LOGS.clear()
                 UI_EVENTS.clear()
+                UI_EVENT_OFFSET = 0
             STOP_REQUESTED.clear()
-            JOB.update(running=True, error="", done=0, total=0, stage="等待处理", completed=0, segments=0, percent=0, gpu={})
+            JOB.update(running=True, error="", done=0, total=0, stage="等待处理", completed=0, segments=0, percent=0, gpu={}, asr={})
             threading.Thread(target=self._run_job, args=(inputs, output_dir), daemon=True).start()
             self._json_response({"started": True})
         except Exception as exc:
@@ -349,7 +355,10 @@ class Handler(SimpleHTTPRequestHandler):
                 JOB["error"] = str(exc)
                 logging.getLogger(__name__).exception("HTML 转写任务失败")
         finally:
-            JOB["running"] = False
+            with LOG_LOCK:
+                if JOB.get("asr"):
+                    JOB["asr"]["finished_at"] = time.time()
+                JOB["running"] = False
 
     def _json_response(self, value, status=200):
         payload = json.dumps(value, ensure_ascii=False).encode("utf-8")
@@ -361,15 +370,27 @@ class Handler(SimpleHTTPRequestHandler):
 
     @staticmethod
     def _record_progress(stage: str, message: str, details: dict) -> None:
+        global UI_EVENT_OFFSET
         if STOP_REQUESTED.is_set():
             raise RuntimeError("用户已停止转写")
         now = datetime.now()
-        event = {"time": now.strftime("%Y-%m-%d %H:%M:%S"), "stage": stage, "message": message, **details}
+        timestamp = time.time()
+        event = {"time": now.strftime("%Y-%m-%d %H:%M:%S"), "timestamp": timestamp, "stage": stage, "message": message, **details}
         with LOG_LOCK:
             UI_EVENTS.append(event)
             if len(UI_EVENTS) > 3000:
                 del UI_EVENTS[:500]
+                UI_EVENT_OFFSET += 500
             JOB["stage"] = message
+            if stage == "audio":
+                JOB["asr"] = {}
+            if stage.startswith("asr_"):
+                if stage == "asr_start":
+                    JOB["asr"] = {"started_at": timestamp, "completed": 0, "percent": 0}
+                state = JOB.setdefault("asr", {})
+                state.update(details, phase=stage, message=message, updated_at=timestamp)
+                if stage in ("asr_loading", "asr_segment"):
+                    state["current_started_at"] = timestamp
             if stage == "asr_start":
                 JOB.update(completed=0, segments=details.get("total", 0), percent=0, gpu=details.get("gpu", {}))
             elif stage == "asr_progress":

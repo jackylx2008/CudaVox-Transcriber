@@ -11,6 +11,10 @@ class AsrBackend(Protocol):
     model_name: str
     device: str
 
+    def prepare(self) -> None:
+        """Load the model before processing clips."""
+        ...
+
     def transcribe(self, audio_path: str | Path) -> str:
         """Transcribe a single audio clip."""
         ...

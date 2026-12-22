@@ -18,5 +18,8 @@ class FunAsrBackend:
         self.model_name = settings.model
         self._transcriber = FunASRTranscriber(settings, device, logger)
 
+    def prepare(self) -> None:
+        _ = self._transcriber.model
+
     def transcribe(self, audio_path: str | Path) -> str:
         return self._transcriber.transcribe(audio_path)

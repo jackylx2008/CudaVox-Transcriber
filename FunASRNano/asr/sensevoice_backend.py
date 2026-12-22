@@ -49,6 +49,9 @@ class SenseVoiceBackend:
         self._model = AutoModel(**kwargs)
         self._postprocess = rich_transcription_postprocess
 
+    def prepare(self) -> None:
+        _ = self.model
+
     def transcribe(self, audio_path: str | Path) -> str:
         generate_kwargs = {
             "input": str(audio_path),

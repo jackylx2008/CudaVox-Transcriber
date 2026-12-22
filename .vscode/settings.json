@@ -4,6 +4,6 @@
   "code-runner.runInTerminal": true,
   "code-runner.fileDirectoryAsCwd": false,
   "code-runner.executorMap": {
-    "python": "$env:PYTHONIOENCODING='utf-8'; & 'C:\\Users\\bcjt_\\anaconda3\\envs\\cudavox\\python.exe' -u"
+    "python": "$env:Path=((([Environment]::GetEnvironmentVariable('Path','Machine')+';'+[Environment]::GetEnvironmentVariable('Path','User')+';'+$env:Path) -split ';' | Where-Object { $_ } | Select-Object -Unique) -join ';'); $env:PYTHONIOENCODING='utf-8'; & 'C:\\Users\\bcjt_\\anaconda3\\envs\\cudavox\\python.exe' -u"
   }
 }
