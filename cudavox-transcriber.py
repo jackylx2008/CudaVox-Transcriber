@@ -28,6 +28,7 @@ from FunASRNano.audio import resolve_audio_files
 from FunASRNano.config import load_settings
 from FunASRNano.pipeline import CudaVoxPipeline
 from FunASRNano.audio import format_timestamp
+from FunASRNano.review_io import write_text_if_changed
 
 ROOT = Path(__file__).resolve().parent
 UI = ROOT / "web" / "index.html"
@@ -165,6 +166,16 @@ class Handler(SimpleHTTPRequestHandler):
                 self.send_error(404)
                 return
             audio_path = Path(item["audio"])
+            if parse_qs(urlparse(self.path).query).get("timeline", [""])[0] == "recognition":
+                from FunASRNano.review_audio import prepare_review_audio
+                try:
+                    audio_path = prepare_review_audio(audio_path, ROOT / ".cudavox" / "review-audio", load_settings().app.ffmpeg_bin)
+                except Exception as exc:
+                    logging.getLogger(__name__).exception("审核音频时间轴准备失败")
+                    self._json_response({"error": f"无法准备精确定位音频：{exc}"}, status=500)
+                    return
+                self._serve_audio(audio_path)
+                return
             if not audio_path.is_file():
                 self.send_error(404, "音频文件不存在")
                 return
@@ -267,15 +278,29 @@ class Handler(SimpleHTTPRequestHandler):
             self._json_response({"selection": value})
             return
         if self.path == "/api/review/save":
+            data = None
+            item = None
             try:
                 size = int(self.headers.get("Content-Length", "0"))
                 data = json.loads(self.rfile.read(size).decode("utf-8"))
                 item = self._find_item(str(data.get("id", "")))
                 if item is None:
                     raise ValueError("当前任务中没有找到这条音频记录。")
-                self._save_marks(item, data.get("decisions", {}), data.get("segment_assignments", {}))
+                self._save_marks(item, data.get("decisions", {}), data.get("segment_assignments", {}), data.get("manual_speakers", {}), data.get("paragraph_edits", {}))
+                try:
+                    self._review_draft_path(item["id"]).unlink(missing_ok=True)
+                except OSError:
+                    logging.getLogger(__name__).warning("审核已保存，但旧草稿清理失败")
                 self._json_response({"saved": True})
             except Exception as exc:
+                if item is not None and isinstance(data, dict):
+                    try:
+                        draft_path = self._review_draft_path(item["id"])
+                        draft_path.parent.mkdir(parents=True, exist_ok=True)
+                        write_text_if_changed(draft_path, json.dumps(data, ensure_ascii=False, indent=2))
+                    except OSError:
+                        logging.getLogger(__name__).exception("保存失败的审核草稿备份失败")
+                logging.getLogger(__name__).exception("声纹审核保存失败")
                 self._json_response({"error": str(exc)}, status=400)
             return
         if self.path == "/api/stop":
@@ -365,6 +390,7 @@ class Handler(SimpleHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(payload)))
+        self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(payload)
 
@@ -402,6 +428,11 @@ class Handler(SimpleHTTPRequestHandler):
             current = next((dict(item) for item in CURRENT_ITEMS if item["id"] == item_id), None)
         return current or dict(_load_recording_index().get(item_id, {})) or None
 
+    @staticmethod
+    def _review_draft_path(item_id: str) -> Path:
+        key = hashlib.sha256(str(item_id).encode("utf-8")).hexdigest()
+        return ROOT / ".cudavox" / "review-drafts" / f"{key}.json"
+
     @classmethod
     def _review_items(cls):
         items_by_id = _load_recording_index()
@@ -422,7 +453,31 @@ class Handler(SimpleHTTPRequestHandler):
                     continue
                 info = speakers.setdefault(label, {"speaker": label, "samples": [], "recommendations": recommendations.get(label, [])})
                 info["samples"].append({"index": segment_index, "start": segment.get("start", 0), "end": segment.get("end", 0), "text": segment.get("text", ""), "assignment": payload.get("segment_assignments", {}).get(str(segment_index), label)})
-            result.append({"id": item["id"], "name": Path(item["audio"]).name, "audio": item["audio"], "speakers": list(speakers.values()), "decisions": payload.get("speaker_review", {})})
+            known_names = {v["speaker_id"]: v["speaker_name"] for v in cls._voiceprints(item)}
+            for label, info in speakers.items():
+                decision = payload.get("speaker_review", {}).get(label, {})
+                info["display_name"] = decision.get("mark") or known_names.get(decision.get("speaker_id")) or label
+            transcript = []
+            for index, segment in enumerate(payload.get("segments", [])):
+                label = segment.get("speaker_label") or segment.get("local_speaker", "")
+                indices = [i for i, raw in enumerate(payload.get("raw_segments", []))
+                           if (raw.get("speaker_label") or raw.get("local_speaker", "")) == label
+                           and float(raw.get("start", 0)) >= float(segment.get("start", 0)) - 0.001
+                           and float(raw.get("end", 0)) <= float(segment.get("end", 0)) + 0.001]
+                transcript.append({"index": index, "start": segment.get("start", 0), "end": segment.get("end", 0),
+                                   "text": segment.get("text", ""), "original_text": segment.get("original_text", segment.get("raw_text", segment.get("text", ""))),
+                                   "speech_mode": segment.get("speech_mode", "single"), "speaker": label,
+                                   "speaker_name": segment.get("speaker_name") or segment.get("speaker_id") or label,
+                                   "assignment": segment.get("reviewed_speaker_label") or payload.get("segment_assignments", {}).get(str(indices[0]) if indices else "", label),
+                                   "raw_indices": indices})
+            draft = None
+            draft_path = cls._review_draft_path(item["id"])
+            if draft_path.is_file():
+                try:
+                    draft = json.loads(draft_path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    pass
+            result.append({"draft": draft, "id": item["id"], "name": Path(item["audio"]).name, "audio": item["audio"], "speakers": list(speakers.values()), "transcript": transcript, "decisions": payload.get("speaker_review", {}), "manual_speakers": payload.get("manual_speakers", {})})
         return result
 
     @staticmethod
@@ -511,6 +566,18 @@ class Handler(SimpleHTTPRequestHandler):
 
     @staticmethod
     def _register_voiceprint(item: dict[str, str], payload: dict, local_speaker: str, name: str, selected_indices: list[int], denoise: bool = False) -> str:
+        # A previous save may have registered the profile before an output write failed.
+        # Reuse that identity on retry instead of creating a duplicate.
+        metadata_path = Path(item["voiceprints"]) / "speakers.json"
+        with VOICEPRINT_DB_LOCK:
+            if metadata_path.is_file():
+                metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+                source = str(Path(item["audio"]).resolve())
+                for speaker_id, info in metadata.get("speakers", {}).items():
+                    if info.get("local_speaker_first_seen") == local_speaker and source in info.get("source_files", []):
+                        info.update(speaker_name=name, mark=name)
+                        write_text_if_changed(metadata_path, json.dumps(metadata, ensure_ascii=False, indent=2))
+                        return speaker_id
         profile = None
         if not isinstance(profile, dict) or not profile.get("embedding") or not profile.get("audio_path"):
             from FunASRNano.audio import build_profile_wav, convert_to_wav
@@ -589,9 +656,7 @@ class Handler(SimpleHTTPRequestHandler):
                 "updated_at": now,
                 "source_files": [str(Path(item["audio"]).resolve())],
             }
-            temp_path = metadata_path.with_suffix(".json.tmp")
-            temp_path.write_text(json.dumps(metadata, ensure_ascii=False, indent=2), encoding="utf-8")
-            temp_path.replace(metadata_path)
+            write_text_if_changed(metadata_path, json.dumps(metadata, ensure_ascii=False, indent=2))
         logging.getLogger(__name__).info(
             "已登记新声纹：%s，名称=%s，特征音频=%s，特征数据=%s，库文件=%s",
             speaker_id, name, profile_audio.resolve(), embedding_path.resolve(), metadata_path.resolve(),
@@ -599,21 +664,55 @@ class Handler(SimpleHTTPRequestHandler):
         return speaker_id
 
     @staticmethod
-    def _save_marks(item: dict[str, str], decisions, segment_assignments=None) -> None:
+    def _save_marks(item: dict[str, str], decisions, segment_assignments=None, manual_speakers=None, paragraph_edits=None) -> None:
         if not isinstance(decisions, dict):
             raise ValueError("说话人审核数据格式错误。")
         path = Path(item["json"])
         payload = json.loads(path.read_text(encoding="utf-8"))
         current = {segment.get("speaker_label") or segment.get("local_speaker", "") for segment in payload.get("raw_segments", [])}
+        if manual_speakers is None:
+            manual_speakers = payload.get("manual_speakers", {})
+        if not isinstance(manual_speakers, dict):
+            raise ValueError("新声纹姓名格式错误。")
+        manual = {}
+        for label, name in manual_speakers.items():
+            if not isinstance(label, str) or not label.startswith("manual_") or not label.removeprefix("manual_").replace("_", "").isalnum() or label in current:
+                raise ValueError("新增说话人标识无效。")
+            if not isinstance(name, str) or not name.strip():
+                raise ValueError("请填写片段新声纹的姓名。")
+            manual[label] = name.strip()
+        current |= set(manual)
+        decisions = {key: dict(value) if isinstance(value, dict) else value for key, value in decisions.items()}
         if not isinstance(segment_assignments, dict):
             raise ValueError("片段归属格式错误。")
         assignments = {}
         raw_segments = payload.get("raw_segments", [])
         for key, label in segment_assignments.items():
-            if not str(key).isdigit() or int(key) >= len(raw_segments) or label not in current | {"noise"}:
+            if not str(key).isdigit() or int(key) >= len(raw_segments) or label not in current | {"noise", "overlap", "unassigned"}:
                 raise ValueError("片段归属无效。")
             assignments[str(key)] = label
+        from FunASRNano.review_annotations import apply_paragraph_edits, SPECIAL_SPEAKERS
+        apply_paragraph_edits(payload, {} if paragraph_edits is None else paragraph_edits, assignments)
         payload["segment_assignments"] = assignments
+        payload["manual_speakers"] = manual
+        for label, name in manual.items():
+            value = decisions.setdefault(label, {})
+            if not isinstance(value, dict):
+                raise ValueError("新声纹审核格式错误。")
+            value.update(status="register", mark=name)
+            indices = value.get("sample_indices", [])
+            if not indices and not payload.get("speaker_review", {}).get(label, {}).get("speaker_id"):
+                raise ValueError(f"请至少保留一个 {name} 的干净片段用于登记声纹。")
+        # Validate the full request before registering any voiceprint.
+        for label, value in decisions.items():
+            if label not in current or not isinstance(value, dict):
+                continue
+            if value.get("status") == "register":
+                if not str(value.get("mark", "")).strip():
+                    raise ValueError(f"请填写 {label} 的姓名或标记后再登记声纹。")
+                indices = value.get("sample_indices", [])
+                if not isinstance(indices, list) or any(type(i) is not int or i < 0 or i >= len(raw_segments) or raw_segments[i].get("speech_mode", "single") != "single" or assignments.get(str(i), raw_segments[i].get("speaker_label") or raw_segments[i].get("local_speaker", "")) != label for i in indices):
+                    raise ValueError("声纹样本选择无效。")
         clean = {}
         for key, value in decisions.items():
             if key not in current or not isinstance(value, dict):
@@ -637,31 +736,63 @@ class Handler(SimpleHTTPRequestHandler):
                         metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
                         metadata["speakers"][speaker_id]["speaker_name"] = mark
                         metadata["speakers"][speaker_id]["mark"] = mark
-                        temp_path = metadata_path.with_suffix(".json.tmp")
-                        temp_path.write_text(json.dumps(metadata, ensure_ascii=False, indent=2), encoding="utf-8")
-                        temp_path.replace(metadata_path)
+                        write_text_if_changed(metadata_path, json.dumps(metadata, ensure_ascii=False, indent=2))
                 else:
                     indices = value.get("sample_indices", [])
                     if not isinstance(indices, list) or any(type(i) is not int or i < 0 for i in indices):
                         raise ValueError("声纹样本选择无效。")
                     speaker_id = Handler._register_voiceprint(item, payload, key, mark, indices, value.get("denoise") is True)
             clean[key] = {"status": status, "speaker_id": speaker_id if status in ("adopt", "register") else "",
-                          "mark": mark}
+                          "mark": mark, "sample_indices": value.get("sample_indices", []), "denoise": value.get("denoise") is True}
         payload["speaker_review"] = clean
-        for collection in ("segments", "raw_segments"):
-            for segment in payload.get(collection, []):
-                label = segment.get("speaker_label") or segment.get("local_speaker", "")
-                decision = clean.get(label, {})
-                if decision.get("status") in ("adopt", "register"):
-                    found = next((v for v in Handler._voiceprints(item) if v["speaker_id"] == decision["speaker_id"]), None)
-                    segment["speaker_id"] = decision["speaker_id"]
-                    segment["speaker_name"] = decision.get("mark") or (found["speaker_name"] if found else decision["speaker_id"])
-                elif decision.get("status") == "reject":
-                    segment["speaker_id"] = label
-                    segment["speaker_name"] = decision.get("mark") or label
-                elif decision.get("mark"):
-                    segment["speaker_name"] = decision["mark"]
-        path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        library = {v["speaker_id"]: v for v in Handler._voiceprints(item)}
+
+        def apply_identity(segment, label):
+            original_label = segment.get("speaker_label") or segment.get("local_speaker", "")
+            prior_label = segment.get("reviewed_speaker_label", original_label)
+            segment["reviewed_speaker_label"] = label
+            decision = clean.get(label, {})
+            if label in SPECIAL_SPEAKERS:
+                segment["speaker_id"] = ""
+                segment["speaker_name"] = SPECIAL_SPEAKERS[label]
+                segment["speaker_similarity"] = None
+                segment["speech_mode"] = "overlap" if label == "overlap" else "skip"
+                return
+            segment["speech_mode"] = "single"
+            if decision.get("status") in ("adopt", "register"):
+                speaker_id = decision["speaker_id"]
+                segment["speaker_id"] = speaker_id
+                segment["speaker_name"] = decision.get("mark") or library.get(speaker_id, {}).get("speaker_name", speaker_id)
+            elif decision.get("status") == "reject" or label != original_label or prior_label != label:
+                segment["speaker_id"] = label
+                segment["speaker_name"] = decision.get("mark") or manual.get(label) or label
+            elif decision.get("mark"):
+                segment["speaker_name"] = decision["mark"]
+            if label != original_label:
+                segment["speaker_similarity"] = None
+
+        for index, segment in enumerate(raw_segments):
+            label = assignments.get(str(index), segment.get("speaker_label") or segment.get("local_speaker", ""))
+            apply_identity(segment, label)
+        # Split only merged entries whose raw clips now have a different identity.
+        # Unaffected entries retain their existing text and timing.
+        rebuilt = []
+        for segment in payload.get("segments", []):
+            source_label = segment.get("speaker_label") or segment.get("local_speaker", "")
+            children = [raw for raw in raw_segments
+                        if (raw.get("speaker_label") or raw.get("local_speaker", "")) == source_label
+                        and float(raw.get("start", 0)) >= float(segment.get("start", 0)) - 0.001
+                        and float(raw.get("end", 0)) <= float(segment.get("end", 0)) + 0.001]
+            labels = {raw.get("reviewed_speaker_label", source_label) for raw in children}
+            if labels == {"noise"}:
+                continue
+            if len(labels) > 1:
+                rebuilt.extend(dict(raw) for raw in children if raw.get("reviewed_speaker_label") != "noise")
+            else:
+                apply_identity(segment, next(iter(labels), source_label))
+                rebuilt.append(segment)
+        payload["segments"] = rebuilt
+        payload["segment_count"] = len(rebuilt)
         final_segments = payload.get("segments", [])
         stem = path.stem
         txt = []
@@ -674,8 +805,12 @@ class Handler(SimpleHTTPRequestHandler):
             srt.extend([str(index), f"{start} --> {end}", speaker, text, ""])
         txt_path = path.parent / f"{stem}.txt"
         srt_path = path.parent / f"{stem}.srt"
-        txt_path.write_text("\n".join(txt).strip() + "\n", encoding="utf-8")
-        srt_path.write_text("\n".join(srt).strip() + "\n", encoding="utf-8")
+        from FunASRNano.review_io import publish_review
+        publish_review({
+            path: json.dumps(payload, ensure_ascii=False, indent=2),
+            txt_path: "\n".join(txt).strip() + "\n",
+            srt_path: "\n".join(srt).strip() + "\n",
+        })
         logging.getLogger(__name__).info(
             "声纹审核已保存：JSON=%s，TXT=%s，SRT=%s",
             path.resolve(), txt_path.resolve(), srt_path.resolve(),

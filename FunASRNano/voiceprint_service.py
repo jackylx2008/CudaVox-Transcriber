@@ -58,9 +58,11 @@ class VoiceprintStore:
         return cast(VoiceprintMetadata, data)
 
     def save(self) -> None:
-        self.metadata_path.write_text(
+        from FunASRNano.review_io import write_text_if_changed
+
+        write_text_if_changed(
+            self.metadata_path,
             json.dumps(self.metadata, ensure_ascii=False, indent=2),
-            encoding="utf-8",
         )
         self.logger.debug("已保存声纹元数据: %s", self.metadata_path.resolve())
 
