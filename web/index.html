@@ -89,7 +89,8 @@ async function pollProgress(){
         }else if(d.job.stage==='转写已停止'){
             document.querySelector('#status').textContent='转写已停止';
         }else if(d.job.total){
-            document.querySelector('#status').textContent=`处理完成：${d.job.done}/${d.job.total} 个音频`;
+            const warning=d.job.ai_warning ? '。'+d.job.ai_warning : '';
+            document.querySelector('#status').textContent=`转写完成：${d.job.done}/${d.job.total} 个音频${warning}`;
         }
         renderAsr();
     }catch(e){

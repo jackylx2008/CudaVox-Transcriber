@@ -11,6 +11,13 @@ from FunASRNano.llamacpp_runtime import LlamaCppServerManager
 from FunASRNano.schemas import QwenTextSettings, TranscriptSegment
 
 
+FIELDS = ("topics", "decisions", "action_items", "open_questions", "risks")
+
+
+def valid_structured_output(value) -> bool:
+    return isinstance(value, dict) and all(isinstance(value.get(key), list) for key in FIELDS)
+
+
 class QwenTextProcessor:
     def __init__(
         self,
@@ -27,6 +34,12 @@ class QwenTextProcessor:
     def _notify_progress(self, stage: str, message: str) -> None:
         if self.progress_callback is not None:
             self.progress_callback(stage, message, {})
+
+    def _report_error(self, task: str, exc: Exception) -> None:
+        self._server_checked = False
+        message = f"本地 AI {task}失败，保留转写文本。{exc}"
+        self.logger.warning("%s [%s] %s", self.settings.model, type(exc).__name__, message)
+        self._notify_progress("external_ai_error", message)
 
     def shutdown(self) -> None:
         if self.server_manager is not None:
@@ -47,8 +60,7 @@ class QwenTextProcessor:
                     max_tokens=self.settings.segment_cleanup_max_tokens,
                 ).strip()
             except Exception as exc:
-                self._notify_progress("external_ai_error", "外部本地 AI 请求失败，保留原始文本")
-                self.logger.warning("Qwen3.6 片段整理失败，保留原始文本: %s", exc)
+                self._report_error("片段整理", exc)
                 continue
             if cleaned:
                 segment.text = cleaned
@@ -67,8 +79,7 @@ class QwenTextProcessor:
                 max_tokens=self.settings.summary_max_tokens,
             ).strip()
         except Exception as exc:
-            self._notify_progress("external_ai_error", "外部本地 AI 摘要失败，已跳过")
-            self.logger.warning("Qwen3.6 总结失败，跳过 summary metadata: %s", exc)
+            self._report_error("摘要", exc)
             return ""
 
     def structured_output(self, segments: list[TranscriptSegment]) -> Any:
@@ -81,17 +92,23 @@ class QwenTextProcessor:
 
         try:
             raw_text = self._chat(
-                prompt=f"{self.settings.structured_prompt.strip()}\n\n{transcript}",
+                prompt=f"{self.settings.structured_prompt.strip()} 仅返回 JSON 对象，五个字段均为数组，无内容时用 []。\n\n{transcript}",
                 max_tokens=self.settings.structured_max_tokens,
             ).strip()
         except Exception as exc:
-            self._notify_progress("external_ai_error", "外部本地 AI 结构化输出失败，已跳过")
-            self.logger.warning("Qwen3.6 结构化输出失败，跳过 structured metadata: %s", exc)
+            self._report_error("结构化输出", exc)
             return None
 
         try:
-            return json.loads(raw_text)
-        except json.JSONDecodeError:
+            body = raw_text
+            if body.startswith("```") and body.endswith("```"):
+                body = body.partition("\n")[2][:-3].strip()
+            result = json.loads(body)
+            if not valid_structured_output(result):
+                raise ValueError("返回的 JSON 缺少必需的数组字段")
+            return result
+        except ValueError as exc:
+            self._report_error("结构化解析", exc)
             return {"raw": raw_text}
 
     def _build_transcript_text(self, segments: list[TranscriptSegment]) -> str:
@@ -136,11 +153,16 @@ class QwenTextProcessor:
             ) as response:
                 response_body = response.read().decode("utf-8")
         except urllib.error.HTTPError as exc:
-            error_body = exc.read().decode("utf-8", errors="replace")
-            raise RuntimeError(f"HTTP {exc.code}: {error_body}") from exc
+            exc.close()
+            raise RuntimeError(f"推理请求返回 HTTP {exc.code} {exc.reason}") from exc
+        except TimeoutError as exc:
+            raise RuntimeError(f"推理等待超过 {self.settings.request_timeout_seconds} 秒") from exc
 
-        self._notify_progress("external_ai_done", "外部本地 AI 文本处理完成")
-        return self._extract_message_content(json.loads(response_body))
+        content = self._extract_message_content(json.loads(response_body))
+        if not content.strip():
+            raise ValueError("模型返回空文本")
+        self._notify_progress("external_ai_done", "本地 AI 已返回文本")
+        return content
 
     def _headers(self) -> dict[str, str]:
         if not self.settings.api_key:

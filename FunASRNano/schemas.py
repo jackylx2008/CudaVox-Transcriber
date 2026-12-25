@@ -62,14 +62,14 @@ class QwenTextSettings:
     base_url: str = "http://127.0.0.1:8080/v1"
     model: str = "Qwen3.6-27B-Q4_K_M"
     api_key: str = ""
-    request_timeout_seconds: int = 60
+    request_timeout_seconds: int = 300
     temperature: float = 0.0
     enable_segment_cleanup: bool = False
     enable_summary: bool = True
     enable_structured_output: bool = True
     segment_cleanup_max_tokens: int = 256
     summary_max_tokens: int = 1024
-    structured_max_tokens: int = 1024
+    structured_max_tokens: int = 2048
     summary_input_max_chars: int = 12000
     cleanup_prompt: str = (
         "你是中文会议转写校对助手。只修正明显的 ASR 错字、同音词、标点和格式，"

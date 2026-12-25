@@ -75,6 +75,10 @@ vm.runInContext(script, context);
   assert.equal(nodes.get('#run').hidden, false);
   assert.equal(nodes.get('#stopJob').hidden, true);
 
+  payload.job = {running:false, done:1, total:1, ai_warning:'本地 AI 推理等待超过 300 秒'};
+  await vm.runInContext('pollProgress()', context);
+  assert.match(nodes.get('#status').textContent, /转写完成.*1\/1.*本地 AI.*300 秒/);
+
   // A later job can reset the server cursor and must clear the previous ASR box.
   payload = {events: [], count: 0, job: {running: true, stage: '正在识别说话人', asr: {}}};
   await vm.runInContext('pollProgress()', context);

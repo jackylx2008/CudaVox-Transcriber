@@ -328,7 +328,7 @@ class Handler(SimpleHTTPRequestHandler):
                 UI_EVENTS.clear()
                 UI_EVENT_OFFSET = 0
             STOP_REQUESTED.clear()
-            JOB.update(running=True, error="", done=0, total=0, stage="等待处理", completed=0, segments=0, percent=0, gpu={}, asr={})
+            JOB.update(running=True, error="", ai_warning="", done=0, total=0, stage="等待处理", completed=0, segments=0, percent=0, gpu={}, asr={})
             threading.Thread(target=self._run_job, args=(inputs, output_dir), daemon=True).start()
             self._json_response({"started": True})
         except Exception as exc:
@@ -408,6 +408,8 @@ class Handler(SimpleHTTPRequestHandler):
                 del UI_EVENTS[:500]
                 UI_EVENT_OFFSET += 500
             JOB["stage"] = message
+            if stage == "external_ai_error":
+                JOB["ai_warning"] = message
             if stage == "audio":
                 JOB["asr"] = {}
             if stage.startswith("asr_"):

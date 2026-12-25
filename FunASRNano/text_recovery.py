@@ -8,15 +8,8 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 from FunASRNano.llamacpp_runtime import LlamaCppServerManager
-from FunASRNano.qwen_text_service import QwenTextProcessor
+from FunASRNano.qwen_text_service import FIELDS, QwenTextProcessor, valid_structured_output
 from FunASRNano.schemas import Settings, TranscriptSegment
-
-
-FIELDS = ("topics", "decisions", "action_items", "open_questions", "risks")
-
-
-def _valid_result(value) -> bool:
-    return isinstance(value, dict) and all(isinstance(value.get(key), list) for key in FIELDS)
 
 
 def _write_json(path: Path, value: dict) -> None:
@@ -37,7 +30,7 @@ def recover_structured_output(json_path: str | Path, settings: Settings, logger,
     original = path.read_bytes()
     document = json.loads(original.decode("utf-8"))
     metadata = document.setdefault("metadata", {})
-    if _valid_result(metadata.get("structured")):
+    if valid_structured_output(metadata.get("structured")):
         return {"status": "already_complete", "json": str(path)}
     lines = []
     for segment in document.get("segments", []):
@@ -66,7 +59,7 @@ def recover_structured_output(json_path: str | Path, settings: Settings, logger,
     if checkpoint.exists():
         cached = json.loads(checkpoint.read_text(encoding="utf-8"))
         if cached.get("fingerprint") == fingerprint:
-            if not isinstance(cached.get("results"), list) or len(cached["results"]) > len(chunks) or not all(_valid_result(result) for result in cached["results"]):
+            if not isinstance(cached.get("results"), list) or len(cached["results"]) > len(chunks) or not all(valid_structured_output(result) for result in cached["results"]):
                 raise ValueError("结构化输出检查点内容无效，已保留原始转写。")
             state = cached
     manager = LlamaCppServerManager(settings.llamacpp, logger)
@@ -81,7 +74,7 @@ def recover_structured_output(json_path: str | Path, settings: Settings, logger,
             if progress_callback:
                 progress_callback("external_ai_retry", message, {})
             result = processor.structured_output([TranscriptSegment(start=0, end=0, text=chunks[index])])
-            if not _valid_result(result):
+            if not valid_structured_output(result):
                 raise RuntimeError("结构化输出未返回完整 JSON 数组字段；已保留转写和此前完成的文本部分，请检查 AI 服务日志。")
             state["results"].append(result)
             _write_json(checkpoint, state)
